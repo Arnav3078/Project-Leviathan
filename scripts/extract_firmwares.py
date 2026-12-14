@@ -66,7 +66,7 @@ def extract_erofs(img_path: Path, out_dir: Path) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    run(["fsck.erofs", f"--extract={out_dir}", "--xattrs", "--preserve", str(img_path)])
+    run(["fsck.erofs", f"--extract={out_dir}", str(img_path)])
 
 
 def extract_ext4_or_erofs(img_path: Path, out_dir: Path) -> None:
