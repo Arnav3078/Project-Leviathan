@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Adapt S26 Ultra Beta 2 system/system_ext APKs for Galaxy M51 (One UI 9.5 / Android 17).
+
+Strict constraints:
+- Keep ALL S26U features enabled (no debloating/disabling).
+- Keep stock Samsung Settings and Software Update intact (no UN1CA Settings UI
+  and no SoftwareUpdateUtils replacements).
+- Only use SM-S948B (base) and SM-M515F (stock) assets.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
+from smali_utils import (
+    build_target,
+    decode_target,
+    ensure_platform_keys,
+    find_smali,
+    find_smali_glob,
+    patch_method_return_const,
+    replace_method_body,
+    sign_apk,
+)
+
+
+def _sub_required(
+    pattern: str,
+    replacement: str,
+    text: str,
+    desc: str,
+    *,
+    count: int = 0,
+    flags: int = 0,
+) -> str:
+    new_text, n = re.subn(pattern, replacement, text, count=count, flags=flags)
+    if n == 0:
+        raise RuntimeError(f"Expected pattern not found while patching {desc}")
+    return new_text
+
+
+def _patch_in_method(
+    code: str,
+    sig_substr: str,
+    fn,
+    desc: str,
+) -> str:
+    idx = code.find(sig_substr)
+    if idx == -1:
+        raise RuntimeError(f"Method {sig_substr!r} not found for {desc}")
+    m_start = code.rfind(".method ", 0, idx)
+    m_end = code.find(".end method", idx)
+    if m_start == -1 or m_end == -1:
+        raise RuntimeError(f"Malformed method bounds for {sig_substr!r} in {desc}")
+    m_end += len(".end method")
+    old_block = code[m_start:m_end]
+    new_block = fn(old_block)
+    return code[:m_start] + new_block + code[m_end:]
+
+
+def _zipalign(apk_path: Path, tools_dir: Path | None = None) -> None:
+    za = None
+    if tools_dir and (tools_dir / "zipalign").exists():
+        za = str(tools_dir / "zipalign")
+    else:
+        za = shutil.which("zipalign")
+    if not za:
+        raise FileNotFoundError("zipalign not found in tools_dir or PATH")
+    tmp = apk_path.with_suffix(".aligned.apk")
+    subprocess.run([za, "-f", "-p", "4", str(apk_path), str(tmp)], check=True)
+    shutil.move(tmp, apk_path)
+
+
+def _find_stock_file(stock_dir: Path, rel_candidates: list[str]) -> Path:
+    for rel in rel_candidates:
+        p = stock_dir / rel
+        if p.exists():
+            return p
+    raise FileNotFoundError(f"None of {rel_candidates} exist under {stock_dir}")
+
+
+# ---------------------------------------------------------------------------
+# 1. Side-mounted Fingerprint & BiometricSetting / SystemUI / SecSettings
+# ---------------------------------------------------------------------------
+def patch_biometric_setting(dec_dir: Path) -> None:
+    print("Patching BiometricSetting.apk smali...")
+    uc = find_smali(dec_dir, "com/samsung/android/biometrics/app/setting/Utils$Config.smali")
+    txt = uc.read_text(encoding="utf-8")
+    if "const/4 v2, 0x0" not in txt or "const/4 v3, 0x1" not in txt:
+        raise RuntimeError("BiometricSetting Utils$Config <clinit> register constants changed")
+
+    txt = txt.replace(
+        "sput-boolean v3, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FP_FEATURE_SENSOR_IS_IN_DISPLAY_TYPE:Z",
+        "sput-boolean v2, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FP_FEATURE_SENSOR_IS_IN_DISPLAY_TYPE:Z",
+    )
+    txt = txt.replace(
+        "sput-boolean v3, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FP_FEATURE_SENSOR_IS_ULTRASONIC:Z",
+        "sput-boolean v2, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FP_FEATURE_SENSOR_IS_ULTRASONIC:Z",
+    )
+    txt = _sub_required(
+        r"sput-boolean\s+v\d+,\s+Lcom/samsung/android/biometrics/app/setting/Utils\$Config;->FEATURE_FINGERPRINT_JDM_HAL:Z",
+        "sput-boolean v3, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FEATURE_FINGERPRINT_JDM_HAL:Z",
+        txt,
+        "BiometricSetting FEATURE_FINGERPRINT_JDM_HAL",
+    )
+    for needle in [
+        "sput-boolean v2, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FP_FEATURE_SENSOR_IS_IN_DISPLAY_TYPE:Z",
+        "sput-boolean v2, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FP_FEATURE_SENSOR_IS_ULTRASONIC:Z",
+        "sput-boolean v3, Lcom/samsung/android/biometrics/app/setting/Utils$Config;->FEATURE_FINGERPRINT_JDM_HAL:Z",
+    ]:
+        if needle not in txt:
+            raise RuntimeError(f"BiometricSetting verification failed: {needle}")
+    uc.write_text(txt, encoding="utf-8", newline="\n")
+
+
+def patch_systemui(dec_dir: Path) -> None:
+    print("Patching SystemUI.apk smali...")
+    ls = find_smali(dec_dir, "com/android/systemui/LsRune.smali")
+    ltxt = ls.read_text(encoding="utf-8")
+    if "const/4 v2, 0x0" not in ltxt or "const/4 v3, 0x1" not in ltxt:
+        raise RuntimeError("SystemUI LsRune <clinit> register constants changed")
+    ltxt = ltxt.replace(
+        "sput-boolean v3, Lcom/android/systemui/LsRune;->SECURITY_FINGERPRINT_IN_DISPLAY:Z",
+        "sput-boolean v2, Lcom/android/systemui/LsRune;->SECURITY_FINGERPRINT_IN_DISPLAY:Z",
+    )
+    if "sput-boolean v2, Lcom/android/systemui/LsRune;->SECURITY_FINGERPRINT_IN_DISPLAY:Z" not in ltxt:
+        raise RuntimeError("SystemUI SECURITY_FINGERPRINT_IN_DISPLAY patch failed")
+    ls.write_text(ltxt, encoding="utf-8", newline="\n")
+
+    dt = find_smali(dec_dir, "com/android/systemui/util/DeviceType.smali")
+    dtxt = dt.read_text(encoding="utf-8")
+    dtxt = patch_method_return_const(dtxt, "isInDisplayFingerprintSupported()Z", "0x0")
+    dtxt = patch_method_return_const(dtxt, "isSideFingerprintSupported()Z", "0x1")
+    dt.write_text(dtxt, encoding="utf-8", newline="\n")
+
+    for lmb in find_smali_glob(dec_dir, "com/android/systemui/keyguard/KeyguardViewMediatorHelperImpl*.smali"):
+        t = lmb.read_text(encoding="utf-8")
+        if '"1,60,120"' in t or '"60,120"' in t:
+            t = t.replace('"1,60,120"', '"60"').replace('"60,120"', '"60"')
+            lmb.write_text(t, encoding="utf-8", newline="\n")
+
+
+def patch_sec_settings(dec_dir: Path) -> None:
+    """Apply ONLY M51 hardware/display/FP fixes; keep stock Settings UI & OTA intact."""
+    print("Patching SecSettings.apk smali (hardware-only, preserving stock UI/OTA)...")
+    fsu = find_smali(dec_dir, "com/samsung/android/settings/biometrics/fingerprint/FingerprintSettingsUtils.smali")
+    ft = fsu.read_text(encoding="utf-8")
+    ft = ft.replace("google_touch_display_ultrasonic", "google_touch_side,settings=3,navi=1")
+    fsu.write_text(ft, encoding="utf-8", newline="\n")
+
+    sdu = find_smali(dec_dir, "com/samsung/android/settings/display/SecDisplayUtils.smali")
+    st = sdu.read_text(encoding="utf-8")
+    st = _patch_in_method(
+        st,
+        "getHighRefreshRateSeamlessType(I)I",
+        lambda b: b.replace("const/4 p0, 0x4", "const/4 p0, 0x0"),
+        "SecDisplayUtils.getHighRefreshRateSeamlessType",
+    )
+    st = st.replace('"1,60,120"', '"60"').replace('"60,120"', '"60"')
+    sdu.write_text(st, encoding="utf-8", newline="\n")
+
+
+def patch_settings_provider(dec_dir: Path) -> None:
+    print("Patching SettingsProvider.apk smali...")
+    dbh = find_smali(dec_dir, "com/android/providers/settings/DatabaseHelper.smali")
+    txt = dbh.read_text(encoding="utf-8")
+    txt = _patch_in_method(
+        txt,
+        "loadRefreshRateMode(Landroid/database/sqlite/SQLiteStatement;Ljava/lang/String;)V",
+        lambda b: b.replace('const-string v0, "4"', 'const-string v0, "0"'),
+        "DatabaseHelper.loadRefreshRateMode",
+    )
+    dbh.write_text(txt, encoding="utf-8", newline="\n")
+
+
+def patch_teleservice(dec_dir: Path) -> None:
+    print("Patching TeleService.apk smali...")
+    sfs = find_smali(dec_dir, "com/samsung/telephony/model/feature/SamsungFeatureSatellite.smali")
+    txt = sfs.read_text(encoding="utf-8")
+    txt = txt.replace("onebinary entitlement_sa", "onebinary embms_qc")
+    sfs.write_text(txt, encoding="utf-8", newline="\n")
+
+
+# ---------------------------------------------------------------------------
+# 2. SDHMS (M51 SIOP & DVFS policy from M51 stock APK, unencrypted assets)
+# ---------------------------------------------------------------------------
+def patch_sdhms_smali(dec_dir: Path) -> None:
+    print("Patching SDHMS smali...")
+    j0 = find_smali(dec_dir, "o5/j0.smali")
+    jtxt = j0.read_text(encoding="utf-8")
+    jtxt = jtxt.replace('"siop_m3q_sm8850"', '"siop_m51_sm7150"')
+    j0.write_text(jtxt, encoding="utf-8", newline="\n")
+
+    dc = find_smali(dec_dir, "d4/c.smali")
+    dtxt = dc.read_text(encoding="utf-8")
+    dtxt = dtxt.replace('"SM6375"', '"SM7150"').replace('"dvfs_policy_default"', '"dvfs_policy_sm7150_xx"')
+    dc.write_text(dtxt, encoding="utf-8", newline="\n")
+
+    le = find_smali(dec_dir, "l4/e.smali")
+    ltxt = le.read_text(encoding="utf-8")
+    ltxt = ltxt.replace('"dvfs_policy_default"', '"dvfs_policy_sm7150_xx"')
+    le.write_text(ltxt, encoding="utf-8", newline="\n")
+
+    oht = find_smali(dec_dir, "com/sec/android/sdhms/thermal/overheatcontrol/overheatcomplex/OverheatComplexType.smali")
+    body = (
+        "    .locals 1\n\n"
+        "    const-class v0, Lcom/sec/android/sdhms/thermal/overheatcontrol/overheatcomplex/OverheatComplexType;\n\n"
+        "    :try_start_0\n"
+        "    invoke-static {v0, p0}, Ljava/lang/Enum;->valueOf(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;\n\n"
+        "    move-result-object p0\n\n"
+        "    check-cast p0, Lcom/sec/android/sdhms/thermal/overheatcontrol/overheatcomplex/OverheatComplexType;\n"
+        "    :try_end_0\n"
+        "    .catch Ljava/lang/IllegalArgumentException; {:try_start_0 .. :try_end_0} :catch_0\n\n"
+        "    return-object p0\n\n"
+        "    :catch_0\n"
+        "    sget-object p0, Lcom/sec/android/sdhms/thermal/overheatcontrol/overheatcomplex/OverheatComplexType;->h:Lcom/sec/android/sdhms/thermal/overheatcontrol/overheatcomplex/OverheatComplexType;\n\n"
+        "    return-object p0"
+    )
+    otxt, _ = replace_method_body(
+        oht.read_text(encoding="utf-8"),
+        "valueOf(Ljava/lang/String;)Lcom/sec/android/sdhms/thermal/overheatcontrol/overheatcomplex/OverheatComplexType;",
+        body,
+    )
+    oht.write_text(otxt, encoding="utf-8", newline="\n")
+
+
+def patch_sdhms_zip_assets(apk_path: Path, stock_dir: Path) -> None:
+    print("Injecting M51 stock SIOP/DVFS XMLs into SDHMS.apk assets & res/raw...")
+    stock_sdhms = _find_stock_file(
+        stock_dir,
+        [
+            "system/system/priv-app/SamsungDeviceHealthManagerService/SamsungDeviceHealthManagerService.apk",
+            "system/priv-app/SamsungDeviceHealthManagerService/SamsungDeviceHealthManagerService.apk",
+        ],
+    )
+    with zipfile.ZipFile(stock_sdhms, "r") as zs:
+        siop_m51 = zs.read("res/raw/siop_m51_sm7150.xml")
+        siop_def = zs.read("res/raw/siop_default.xml")
+        ssrm_def = zs.read("res/raw/ssrm_default.xml")
+        dvfs_7150 = zs.read("res/raw/dvfs_policy_sm7150_xx.xml")
+
+    replacements = {
+        "assets/siop_m51_sm7150.xml": (siop_m51, zipfile.ZIP_DEFLATED),
+        "assets/siop_default.xml": (siop_def, zipfile.ZIP_DEFLATED),
+        "assets/ssrm_default.xml": (ssrm_def, zipfile.ZIP_DEFLATED),
+        "res/raw/dvfs_policy_sm7150_xx.xml": (dvfs_7150, zipfile.ZIP_DEFLATED),
+    }
+    remove_set = {"assets/siop_default", "assets/siop_model", "assets/ssrm_default"} | set(replacements.keys())
+
+    tmp_apk = apk_path.with_suffix(".tmp.apk")
+    with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout:
+        for info in zin.infolist():
+            if info.filename in remove_set or info.filename.startswith("META-INF/"):
+                continue
+            data = zin.read(info.filename)
+            zi = zipfile.ZipInfo(info.filename, date_time=(2009, 1, 1, 0, 0, 0))
+            zi.compress_type = info.compress_type
+            zi.external_attr = info.external_attr
+            zout.writestr(zi, data)
+        for name, (payload, ctype) in replacements.items():
+            zi = zipfile.ZipInfo(name, date_time=(2009, 1, 1, 0, 0, 0))
+            zi.compress_type = ctype
+            zout.writestr(zi, payload)
+    shutil.move(tmp_apk, apk_path)
+
+
+# ---------------------------------------------------------------------------
+# 3. Knox Matrix, Secure Folder, Settings Intelligence, Camera & Video Codecs
+# ---------------------------------------------------------------------------
+def patch_kmx(dec_dir: Path) -> None:
+    print("Patching KmxService.apk smali...")
+    pkgs = [
+        "com/samsung/android/kmxservice/common/util",
+        "com/samsung/android/kmxservice/fabrickeystore/keystore/cert",
+        "com/samsung/android/kmxservice/sdk/trustchain/util",
+    ]
+    for pkg in pkgs:
+        rot = find_smali(dec_dir, f"{pkg}/RootOfTrust.smali")
+        rt = rot.read_text(encoding="utf-8")
+        rt = patch_method_return_const(rt, "getVerifiedBootState()I", "0x0")
+        rt = patch_method_return_const(rt, "isDeviceLocked()Z", "0x1")
+        rot.write_text(rt, encoding="utf-8", newline="\n")
+
+        ist = find_smali(dec_dir, f"{pkg}/IntegrityStatus.smali")
+        it = ist.read_text(encoding="utf-8")
+        if "getStatus()I" in it:
+            it = patch_method_return_const(it, "getStatus()I", "0x0")
+        it = patch_method_return_const(it, "isNormal()Z", "0x1")
+        ist.write_text(it, encoding="utf-8", newline="\n")
+
+
+def patch_secure_folder(dec_dir: Path) -> None:
+    print("Patching SecureFolder.apk smali...")
+    wvm = find_smali(dec_dir, "com/samsung/knox/securefolder/provisioning/setup/viewmodel/WelcomeViewModel.smali")
+    txt = patch_method_return_const(wvm.read_text(encoding="utf-8"), "isCompromisedDevice()Z", "0x0")
+    wvm.write_text(txt, encoding="utf-8", newline="\n")
+
+
+def patch_settings_intelligence(dec_dir: Path) -> None:
+    print("Patching SecSettingsIntelligence.apk smali...")
+    rune = find_smali(dec_dir, "com/samsung/android/settings/intelligence/Rune.smali")
+    txt = rune.read_text(encoding="utf-8")
+    # Ensure getSemanticSearchVersion() >= 400 (S26U returns 0x1fe = 510; preserve >= 400)
+    m = re.search(r"\.method public static getSemanticSearchVersion\(\)I.*?\n\.end method", txt, flags=re.DOTALL)
+    if not m or ("0x1fe" not in m.group(0) and "0x190" not in m.group(0)):
+        txt = patch_method_return_const(txt, "getSemanticSearchVersion()I", "0x1fe")
+    txt = patch_method_return_const(txt, "getSupportSearchInAppAssist()Z", "0x1")
+    rune.write_text(txt, encoding="utf-8", newline="\n")
+
+
+def _patch_encoder_color_format(dec_dir: Path, rel_path: str, method_sig: str) -> None:
+    sf = find_smali(dec_dir, rel_path)
+    txt = sf.read_text(encoding="utf-8")
+    txt = _patch_in_method(
+        txt,
+        method_sig,
+        lambda b: re.sub(r"(const(?:/high16)?\s+[vp]\d+,\s*)0x7f420888\b", r"\g<1>0x7f000789", b),
+        f"{rel_path}:{method_sig}",
+    )
+    sf.write_text(txt, encoding="utf-8", newline="\n")
+
+
+def patch_samsung_camera(dec_dir: Path) -> None:
+    print("Patching SamsungCamera.apk smali...")
+    candidates = []
+    for p in dec_dir.rglob("*.smali"):
+        content = p.read_text(encoding="utf-8", errors="ignore")
+        if "mOneUiVersionCode" in content and (
+            "argument is invalid - " in content or ".field public static final enum V9_" in content
+        ):
+            candidates.append(p)
+    if not candidates:
+        raise RuntimeError("OneUI version enum class not found in SamsungCamera.apk")
+    for tf in candidates:
+        code = tf.read_text(encoding="utf-8")
+        class_type = [l for l in code.splitlines() if l.startswith(".class ")][0].split()[-1]
+        fallback = "V9_5" if "V9_5:" in code else ("V9_0" if "V9_0:" in code else "V8_0")
+        body = (
+            "    .locals 5\n\n"
+            f"    invoke-static {{}}, {class_type}->values()[{class_type}\n\n"
+            "    move-result-object v0\n\n"
+            "    array-length v1, v0\n\n"
+            "    const/4 v2, 0x0\n\n"
+            "    :goto_0\n"
+            "    if-ge v2, v1, :cond_1\n\n"
+            "    aget-object v3, v0, v2\n\n"
+            "    const/4 v4, -0x1\n\n"
+            "    if-eq p0, v4, :cond_0\n\n"
+            f"    iget v4, v3, {class_type}->mOneUiVersionCode:I\n\n"
+            "    if-ne v4, p0, :cond_0\n\n"
+            "    return-object v3\n\n"
+            "    :cond_0\n"
+            "    add-int/lit8 v2, v2, 0x1\n\n"
+            "    goto :goto_0\n\n"
+            "    :cond_1\n"
+            f"    sget-object v0, {class_type}->{fallback}:{class_type}\n\n"
+            "    return-object v0"
+        )
+        new_code, _ = replace_method_body(code, f"a(I){class_type}", body)
+        tf.write_text(new_code, encoding="utf-8", newline="\n")
+
+    _patch_encoder_color_format(
+        dec_dir,
+        "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",
+        "configCodec(Lcom/samsung/vcore/sum/core/message/Message;)V",
+    )
+
+
+def patch_motion_photo(dec_dir: Path) -> None:
+    print("Patching MotionPhoto.apk smali...")
+    _patch_encoder_color_format(
+        dec_dir,
+        "com/samsung/android/motionphoto/utils/v2/video/transcoding/VideoTrackTranscoder.smali",
+        "getVideoEncodingFormat(",
+    )
+    _patch_encoder_color_format(
+        dec_dir,
+        "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",
+        "configCodec(Lcom/samsung/vcore/sum/core/message/Message;)V",
+    )
+    _patch_encoder_color_format(
+        dec_dir,
+        "com/samsung/android/motionphoto/utils/v2/video/transition/renderer/TransitionEncoder.smali",
+        "createEncoder()Landroid/media/MediaCodec;",
+    )
+
+
+def patch_global_postproc(dec_dir: Path) -> None:
+    print("Patching GlobalPostProcMgr.apk smali...")
+    _patch_encoder_color_format(
+        dec_dir,
+        "com/samsung/android/sum/core/filter/EncoderFilter.smali",
+        "configCodec(Lcom/samsung/android/sum/core/message/Message;)V",
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. SpriteWallpaper & wallpaper-res.apk (1080p @ 60fps for SM7150 VPU & space)
+# ---------------------------------------------------------------------------
+def patch_sprite_wallpaper(dec_dir: Path, fps_scale: float = 60.0 / 90.0) -> None:
+    print("Patching SpriteWallpaper.apk smali...")
+    c_sm = find_smali(dec_dir, "com/samsung/android/wallpaper/live/infinity/c.smali")
+    txt = c_sm.read_text(encoding="utf-8")
+
+    # Replace the SEM_FIRST_SDK_INT branch with scaled 60fps transitions
+    t_str = (
+        "AOD AOD 0 300 1200 0.17 0.17 0.1 1\\n"
+        "AOD LOCK 0 700 1000 0.33 0 0.1 1\\n"
+        "AOD HOME 0 2040 2500 0.33 0 0.1 1\\n"
+        "LOCK HOME 700 2040 1500 0.17 0.17 0.1 1\\n"
+        "LOCK TOUCH 700 1750 1500 0.17 0.17 0.1 1"
+    )
+
+    def _scale_tfi(s: str) -> str:
+        out_lines = []
+        for line in s.split("\\n"):
+            parts = line.split(" ")
+            if len(parts) >= 4:
+                parts[2] = str(round(int(parts[2]) * fps_scale))
+                parts[3] = str(round(int(parts[3]) * fps_scale))
+            out_lines.append(" ".join(parts))
+        return "\\n".join(out_lines)
+
+    scaled = _scale_tfi(t_str)
+    clinit_body = (
+        "    .locals 1\n\n"
+        f'    const-string v0, "{scaled}"\n\n'
+        "    sput-object v0, Lcom/samsung/android/wallpaper/live/infinity/c;->t:Ljava/lang/String;\n\n"
+        "    return-void"
+    )
+    txt, _ = replace_method_body(txt, "static constructor <clinit>()V", clinit_body)
+    c_sm.write_text(txt, encoding="utf-8", newline="\n")
+
+
+def _probe_fps(video_path: Path) -> float:
+    out = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=r_frame_rate",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(video_path),
+        ],
+        text=True,
+    ).strip()
+    if "/" in out:
+        num, den = out.split("/", 1)
+        return float(num) / float(den)
+    return float(out)
+
+
+def _scale_transition_info(tfi: str, ratio: float) -> str:
+    lines = []
+    for line in tfi.split("\n"):
+        parts = line.split()
+        if len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+            parts[2] = str(round(int(parts[2]) * ratio))
+            parts[3] = str(round(int(parts[3]) * ratio))
+        lines.append(" ".join(parts))
+    return "\n".join(lines)
+
+
+def patch_wallpaper_res(
+    apk_path: Path,
+    tmp_dir: Path,
+    cert_pem: Path,
+    pk8: Path,
+    tools_dir: Path | None = None,
+) -> float:
+    """Transcode wallpaper-res.apk 90/120fps videos -> 1080p@60fps and resize WEBPs."""
+    print(f"Optimizing {apk_path.name} (1080p@60fps MP4 + 2400px WEBP)...")
+    work = tmp_dir / "wallpaper_res_work"
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True, exist_ok=True)
+
+    ratios: dict[str, float] = {}
+    replaced: dict[str, tuple[Path, int]] = {}
+    json_updates: dict[str, bytes] = {}
+
+    with zipfile.ZipFile(apk_path, "r") as zin:
+        for info in zin.infolist():
+            name = info.filename
+            if re.match(r"res/raw/video_\d+\.mp4$", name):
+                src = Path(zin.extract(name, work))
+                src_fps = _probe_fps(src)
+                target_fps = 60.0
+                ratio = target_fps / src_fps if src_fps > 0 else 1.0
+                ratios[Path(name).name] = ratio
+                dst = src.with_suffix(".60fps.mp4")
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(src),
+                        "-c:v",
+                        "libx264",
+                        "-c:a",
+                        "copy",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-crf",
+                        "20",
+                        "-g",
+                        "1",
+                        "-preset",
+                        "veryfast",
+                        "-tune",
+                        "zerolatency",
+                        "-movflags",
+                        "use_metadata_tags",
+                        "-map_metadata",
+                        "0",
+                        "-vf",
+                        "fps=60,scale=1080:-2,setsar=1:1",
+                        "-video_track_timescale",
+                        "360000",
+                        "-movie_timescale",
+                        "90000",
+                        str(dst),
+                    ],
+                    check=True,
+                )
+                replaced[name] = (dst, zipfile.ZIP_STORED)
+                print(f"  {Path(name).name}: {src_fps:.0f}fps -> 60fps, {src.stat().st_size // (1024*1024)}MB -> {dst.stat().st_size // (1024*1024)}MB")
+            elif re.match(r"res/drawable-nodpi[^/]*/(?:dex_)?wallpaper_\d+\.webp$", name):
+                src = Path(zin.extract(name, work))
+                dst = src.with_suffix(".2400.webp")
+                subprocess.run(
+                    ["cwebp", "-quiet", "-q", "95", "-resize", "2400", "2400", str(src), "-o", str(dst)],
+                    check=True,
+                )
+                replaced[name] = (dst, zipfile.ZIP_STORED)
+
+        default_ratio = next(iter(ratios.values()), 60.0 / 90.0)
+        if "res/raw/resources_info.json" in zin.namelist():
+            data = json.loads(zin.read("res/raw/resources_info.json").decode("utf-8"))
+            for item in data.get("phone", []):
+                ss = item.get("type_params", {}).get("service_settings")
+                if not isinstance(ss, dict) or "transition_frame_info" not in ss:
+                    continue
+                fname = ss.get("filename", item.get("filename", ""))
+                r = ratios.get(fname, default_ratio)
+                for k in ("thumbnail_system_frame_no", "thumbnail_lock_frame_no", "thumbnail_frame_no"):
+                    if k in ss and isinstance(ss[k], int):
+                        ss[k] = round(ss[k] * r)
+                if "frame_no" in item and isinstance(item["frame_no"], int):
+                    item["frame_no"] = round(item["frame_no"] * r)
+                ss["transition_frame_info"] = _scale_transition_info(ss["transition_frame_info"], r)
+            json_updates["res/raw/resources_info.json"] = json.dumps(data, indent=2).encode("utf-8")
+
+    tmp_apk = apk_path.with_suffix(".tmp.apk")
+    with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout:
+        for info in zin.infolist():
+            fn = info.filename
+            if fn.startswith("META-INF/"):
+                continue
+            zi = zipfile.ZipInfo(fn, date_time=(2009, 1, 1, 0, 0, 0))
+            zi.external_attr = info.external_attr
+            if fn in replaced:
+                fpath, ctype = replaced[fn]
+                zi.compress_type = ctype
+                zout.writestr(zi, fpath.read_bytes())
+            elif fn in json_updates:
+                zi.compress_type = info.compress_type
+                zout.writestr(zi, json_updates[fn])
+            else:
+                zi.compress_type = info.compress_type
+                zout.writestr(zi, zin.read(fn))
+    shutil.move(tmp_apk, apk_path)
+    _zipalign(apk_path, tools_dir=tools_dir)
+    sign_apk(apk_path, cert_pem, pk8)
+    shutil.rmtree(work, ignore_errors=True)
+    return default_ratio
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Patch S26U Beta 2 APKs for Galaxy M51")
+    ap.add_argument("--work-dir", type=Path, required=True, help="Root holding s26u system/system_ext/product")
+    ap.add_argument("--stock-dir", type=Path, required=True, help="Root holding M51 stock system/vendor/odm")
+    ap.add_argument("--tmp-dir", type=Path, required=True, help="Scratch dir for apktool & keys")
+    ap.add_argument("--tools-dir", type=Path, default=None)
+    args = ap.parse_args()
+
+    keys_dir = args.tmp_dir / "keys"
+    cert_pem, pk8, _ = ensure_platform_keys(keys_dir)
+
+    sys_dir = args.work_dir / "system" / "system"
+    ext_dir = args.work_dir / "system_ext"
+    if not (ext_dir / "priv-app").exists():
+        ext_dir = sys_dir / "system_ext"
+
+    wallpaper_res = sys_dir / "priv-app" / "wallpaper-res" / "wallpaper-res.apk"
+    fps_ratio = 60.0 / 90.0
+    if wallpaper_res.exists():
+        fps_ratio = patch_wallpaper_res(wallpaper_res, args.tmp_dir, cert_pem, pk8, tools_dir=args.tools_dir)
+
+    targets: list[tuple[str, Path, object, object]] = [
+        ("BiometricSetting.apk", sys_dir / "priv-app/BiometricSetting/BiometricSetting.apk", patch_biometric_setting, None),
+        ("SystemUI.apk", ext_dir / "priv-app/SystemUI/SystemUI.apk", patch_systemui, None),
+        ("SecSettings.apk", sys_dir / "priv-app/SecSettings/SecSettings.apk", patch_sec_settings, None),
+        ("SettingsProvider.apk", sys_dir / "priv-app/SettingsProvider/SettingsProvider.apk", patch_settings_provider, None),
+        ("TeleService.apk", sys_dir / "priv-app/TeleService/TeleService.apk", patch_teleservice, None),
+        (
+            "SamsungDeviceHealthManagerService.apk",
+            sys_dir / "priv-app/SamsungDeviceHealthManagerService/SamsungDeviceHealthManagerService.apk",
+            patch_sdhms_smali,
+            lambda p: patch_sdhms_zip_assets(p, args.stock_dir),
+        ),
+        ("KmxService.apk", sys_dir / "priv-app/KmxService/KmxService.apk", patch_kmx, None),
+        ("SecureFolder.apk", sys_dir / "priv-app/SecureFolder/SecureFolder.apk", patch_secure_folder, None),
+        ("SecSettingsIntelligence.apk", sys_dir / "priv-app/SecSettingsIntelligence/SecSettingsIntelligence.apk", patch_settings_intelligence, None),
+        ("SamsungCamera.apk", sys_dir / "priv-app/SamsungCamera/SamsungCamera.apk", patch_samsung_camera, None),
+        ("MotionPhoto.apk", sys_dir / "app/MotionPhoto/MotionPhoto.apk", patch_motion_photo, None),
+        ("GlobalPostProcMgr.apk", sys_dir / "priv-app/GlobalPostProcMgr/GlobalPostProcMgr.apk", patch_global_postproc, None),
+        ("SpriteWallpaper.apk", sys_dir / "priv-app/SpriteWallpaper/SpriteWallpaper.apk", lambda d: patch_sprite_wallpaper(d, fps_ratio), None),
+    ]
+
+    for name, apk_path, smali_fn, post_zip_fn in targets:
+        if not apk_path.exists():
+            raise FileNotFoundError(f"Missing target APK: {apk_path}")
+        dec = args.tmp_dir / "dec_apps" / name
+        decode_target(apk_path, dec, tools_dir=args.tools_dir, no_res=True)
+        smali_fn(dec)
+        build_target(dec, apk_path, tools_dir=args.tools_dir, api=36)
+        if post_zip_fn is not None:
+            post_zip_fn(apk_path)
+        _zipalign(apk_path, tools_dir=args.tools_dir)
+        sign_apk(apk_path, cert_pem, pk8)
+        shutil.rmtree(dec, ignore_errors=True)
+        print(f"[OK] Rebuilt & signed {apk_path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

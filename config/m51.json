@@ -1,0 +1,35 @@
+{
+  "device": {
+    "name": "Galaxy M51",
+    "codename": "m51",
+    "model": "SM-M515F",
+    "platform": "sm7150",
+    "single_system_image": "qssi",
+    "has_system_ext_partition": false,
+    "super_partition_size": 8053063680,
+    "super_group_name": "qti_dynamic_partitions",
+    "super_group_size": 8048869376,
+    "first_api_level": 29,
+    "board_api_level": 30,
+    "board_vndk_version": 30,
+    "disable_avb_signing": true
+  },
+  "sources": {
+    "base_gofile_id": "5w0XpLFB",
+    "base_model": "SM-S948B",
+    "base_csc": "EUX",
+    "stock_model": "SM-M515F",
+    "stock_csc": "BVO",
+    "stock_imei": "357563172596302",
+    "kernel_github_repo": "kurtnettle/android_kernel_samsung_sm7150",
+    "kernel_asset_match": "m51.*ksu.*\\.zip$"
+  },
+  "features": {
+    "fingerprint_sensor": "google_touch_side,settings=3,navi=1",
+    "mdnie_mode": "62481",
+    "dvfs_policy": "dvfs_policy_sm7150_xx",
+    "siop_policy": "siop_m51_sm7150",
+    "lcd_resolution": "1080x2400",
+    "lcd_density": 420
+  }
+}

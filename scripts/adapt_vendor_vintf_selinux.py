@@ -1,0 +1,974 @@
+#!/usr/bin/env python3
+"""Stage partitions and apply M51 hardware/VINTF/SELinux/DFE adaptations.
+
+Strictly uses ONLY S26U Beta 2 (base), M51 Stock (target), LostPrime kernel, and
+in-repo M51 configs/open-source shims (zero 3rd/4th donor firmwares).
+Keeps all S26U AI/Bixby/Now Brief/Gallery features enabled while ensuring clean boot.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from smali_utils import build_target, decode_target, ensure_platform_keys, sign_apk
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+M51_RES_DIR = REPO_ROOT / "resources" / "m51"
+VIB_SHIM_C = REPO_ROOT / "scripts" / "vibrator_shim" / "m51_vibrator_aidl.c"
+
+
+def _set_prop(prop_file: Path, key: str, value: str | None) -> None:
+    """Set or delete a key in an Android build.prop / default.prop file."""
+    if not prop_file.exists():
+        if value is None:
+            return
+        prop_file.parent.mkdir(parents=True, exist_ok=True)
+        prop_file.write_text(f"{key}={value}\n", encoding="utf-8", newline="\n")
+        return
+
+    lines = prop_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out: list[str] = []
+    replaced = False
+    prefix = f"{key}="
+    for line in lines:
+        if line.startswith(prefix):
+            if value is not None and not replaced:
+                out.append(f"{key}={value}")
+                replaced = True
+            # drop duplicate keys or deleted keys
+        else:
+            out.append(line)
+    if value is not None and not replaced:
+        out.append(f"{key}={value}")
+    prop_file.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+
+
+def _set_floating_feature(xml_path: Path, tag: str, value: str) -> None:
+    if not xml_path.exists():
+        return
+    txt = xml_path.read_text(encoding="utf-8")
+    pat = re.compile(rf"<{re.escape(tag)}>.*?</{re.escape(tag)}>", re.DOTALL)
+    rep = f"<{tag}>{value}</{tag}>"
+    if pat.search(txt):
+        txt = pat.sub(rep, txt, count=1)
+    else:
+        txt = txt.replace("</SecFloatingFeatureSet>", f"    {rep}\n</SecFloatingFeatureSet>")
+    xml_path.write_text(txt, encoding="utf-8", newline="\n")
+
+
+def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> None:
+    """Stage S26U system/system_ext/product + M51 vendor/odm into work_dir/."""
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    s26 = layout["s26u"]
+    m51 = layout["m51"]
+
+    def _transfer(src: Path, dst: Path) -> None:
+        if move_mode:
+            shutil.move(str(src), str(dst))
+        else:
+            shutil.copytree(src, dst, symlinks=True)
+
+    print("Staging S26U system, product & folding system_ext -> system/system/system_ext...")
+    _transfer(Path(s26["system"]), work_dir / "system")
+    _transfer(Path(s26["product"]), work_dir / "product")
+
+    # M51 has NO separate system_ext partition: fold system_ext into /system/system/system_ext
+    # and make /system/system_ext -> /system/system_ext (plus handle root symlink /system_ext)
+    sys_root = work_dir / "system"
+    top_sext = sys_root / "system_ext"
+    if top_sext.is_dir() and not top_sext.is_symlink():
+        shutil.rmtree(top_sext)
+    elif top_sext.is_symlink():
+        top_sext.unlink()
+    top_sext.symlink_to("/system/system_ext")
+
+    inner_sext = sys_root / "system" / "system_ext"
+    if inner_sext.exists() or inner_sext.is_symlink():
+        if inner_sext.is_dir() and not inner_sext.is_symlink():
+            shutil.rmtree(inner_sext)
+        else:
+            inner_sext.unlink()
+    _transfer(Path(s26["system_ext"]), inner_sext)
+
+    print("Staging M51 vendor & odm...")
+    _transfer(Path(m51["vendor"]), work_dir / "vendor")
+    if "odm" in m51 and Path(m51["odm"]).exists():
+        _transfer(Path(m51["odm"]), work_dir / "odm")
+    else:
+        (work_dir / "odm").mkdir(parents=True, exist_ok=True)
+
+    # Copy non-conflicting S26U AI/Camera vendor data (midas, singletake, saiv) from our S26U firmware
+    v_blobs = Path(s26.get("vendor_blobs", ""))
+    if v_blobs.exists():
+        for rel in ("etc/midas", "etc/singletake", "saiv"):
+            sp = v_blobs / rel
+            dp = work_dir / "vendor" / rel
+            if sp.exists() and not dp.exists():
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(sp, dp, symlinks=True, dirs_exist_ok=True)
+
+
+def install_vndk_v30(work_dir: Path, m51_sys_dir: Path) -> None:
+    print("Installing VNDK v30 APEX from M51 stock system...")
+    candidates = [
+        m51_sys_dir / "system/system_ext/apex/com.android.vndk.v30.apex",
+        m51_sys_dir / "system_ext/apex/com.android.vndk.v30.apex",
+    ]
+    src_apex = next((p for p in candidates if p.exists()), None)
+    if src_apex is None:
+        raise FileNotFoundError("com.android.vndk.v30.apex not found in M51 stock system")
+
+    dst_apex = work_dir / "system/system/system_ext/apex/com.android.vndk.v30.apex"
+    dst_apex.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_apex, dst_apex)
+
+    sext_manifest = work_dir / "system/system/system_ext/etc/vintf/manifest.xml"
+    txt = sext_manifest.read_text(encoding="utf-8")
+    if "<version>30</version>" not in txt:
+        txt = txt.replace(
+            "</manifest>",
+            "    <vendor-ndk>\n        <version>30</version>\n    </vendor-ndk>\n</manifest>",
+        )
+        sext_manifest.write_text(txt, encoding="utf-8", newline="\n")
+    ET.parse(sext_manifest)
+
+
+def install_m51_aidl_vibrator(work_dir: Path) -> None:
+    """Compile and install open-source AIDL android.hardware.vibrator IVibrator/default service."""
+    print("Building M51 open-source AIDL Vibrator HAL shim...")
+    vendor = work_dir / "vendor"
+    lib_ndk = work_dir / "system/system/lib64/libbinder_ndk.so"
+    lib_c = work_dir / "system/system/lib64/bootstrap/libc.so"
+    if not lib_c.exists():
+        lib_c = work_dir / "system/system/lib64/libc.so"
+    if not lib_ndk.exists() or not lib_c.exists():
+        raise FileNotFoundError("Missing S26U libbinder_ndk.so / libc.so to link AIDL vibrator shim")
+
+    out_bin = vendor / "bin/hw/android.hardware.vibrator-service.m51"
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "clang",
+            "--target=aarch64-linux-android30",
+            "-Os",
+            "-Wall",
+            "-Wextra",
+            "-fPIE",
+            "-pie",
+            "-nostdlib",
+            "-ffreestanding",
+            "-Wl,--dynamic-linker=/system/bin/linker64",
+            "-Wl,-z,now",
+            "-Wl,-z,relro",
+            "-Wl,-s",
+            "-fuse-ld=lld",
+            str(VIB_SHIM_C),
+            str(lib_ndk),
+            str(lib_c),
+            "-o",
+            str(out_bin),
+        ],
+        check=True,
+    )
+    os.chmod(out_bin, 0o755)
+
+    # Remove old HIDL vibrator service & @2.x libraries
+    for rel in (
+        "bin/hw/vendor.samsung.hardware.vibrator@2.2-service",
+        "etc/init/vendor.samsung.hardware.vibrator@2.2-service.rc",
+        "lib64/vendor.samsung.hardware.vibrator@2.0.so",
+        "lib64/vendor.samsung.hardware.vibrator@2.1.so",
+        "lib64/vendor.samsung.hardware.vibrator@2.2.so",
+        "lib/vendor.samsung.hardware.vibrator@2.0.so",
+        "lib/vendor.samsung.hardware.vibrator@2.1.so",
+        "lib/vendor.samsung.hardware.vibrator@2.2.so",
+    ):
+        (vendor / rel).unlink(missing_ok=True)
+
+    rc_path = vendor / "etc/init/android.hardware.vibrator-service.m51.rc"
+    rc_path.parent.mkdir(parents=True, exist_ok=True)
+    rc_path.write_text(
+        "service vendor.vibrator-m51 /vendor/bin/hw/android.hardware.vibrator-service.m51\n"
+        "    class hal\n"
+        "    user system\n"
+        "    group system\n"
+        "    shutdown critical\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    xml_path = vendor / "etc/vintf/manifest/android.hardware.vibrator-service.m51.xml"
+    xml_path.parent.mkdir(parents=True, exist_ok=True)
+    xml_path.write_text(
+        '<manifest version="1.0" type="device">\n'
+        '    <hal format="aidl">\n'
+        "        <name>android.hardware.vibrator</name>\n"
+        "        <version>4</version>\n"
+        "        <fqname>IVibrator/default</fqname>\n"
+        "    </hal>\n"
+        "</manifest>\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    ET.parse(xml_path)
+
+
+def adapt_vintf(work_dir: Path, m51_sys_dir: Path) -> None:
+    print("Adapting VINTF manifests & device compatibility matrix...")
+    vm = work_dir / "vendor/etc/vintf/manifest.xml"
+    txt = vm.read_text(encoding="utf-8")
+
+    # FCM 4 -> 5, IRadio 1.4 -> 1.5
+    txt = re.sub(r'type="device" target-level="4">', 'type="device" target-level="5">', txt)
+    txt = txt.replace("1.4::IRadio", "1.5::IRadio")
+
+    # Remove HIDL configstore & HIDL vibrator blocks (AIDL shim replaces HIDL vibrator)
+    txt = re.sub(
+        r'\s*<hal format="hidl">.*?<name>android\.hardware\.(?:configstore|vibrator)</name>.*?</hal>',
+        "",
+        txt,
+        flags=re.DOTALL,
+    )
+    if '<kernel target-level="5"' not in txt:
+        txt = txt.replace("</manifest>", '    <kernel target-level="5"/>\n</manifest>')
+    vm.write_text(txt, encoding="utf-8", newline="\n")
+    ET.parse(vm)
+
+    for rel in (
+        "bin/hw/android.hardware.configstore@1.1-service",
+        "etc/init/android.hardware.configstore@1.1-service.rc",
+        "etc/seccomp_policy/configstore@1.1.policy",
+    ):
+        (work_dir / "vendor" / rel).unlink(missing_ok=True)
+
+    # M51 compatibility_matrix.device.xml -> version 9.0 + Android 17 sepolicy-version 202604
+    src_cm = m51_sys_dir / "system/etc/vintf/compatibility_matrix.device.xml"
+    dst_cm = work_dir / "system/system/etc/vintf/compatibility_matrix.device.xml"
+    cm_txt = src_cm.read_text(encoding="utf-8")
+    cm_txt = re.sub(r'(<compatibility-matrix[^>]*\bversion=")[^"]*"', r'\g<1>9.0"', cm_txt, count=1)
+    se_block = "\n".join(
+        f"        <sepolicy-version>{v}</sepolicy-version>"
+        for v in ("29.0", "30.0", "31.0", "32.0", "33.0", "34.0", "202404", "202504", "202604")
+    )
+    cm_txt = re.sub(
+        r"(?:\s*<sepolicy-version>[^<]+</sepolicy-version>)+",
+        "\n" + se_block,
+        cm_txt,
+        count=1,
+    )
+    dst_cm.write_text(cm_txt, encoding="utf-8", newline="\n")
+    ET.parse(dst_cm)
+
+
+def adapt_selinux(work_dir: Path, m51: dict) -> None:
+    print("Adapting SELinux mappings & M51 policies (and validating with secilc)...")
+    vers_file = work_dir / "vendor/etc/selinux/plat_sepolicy_vers.txt"
+    ver = vers_file.read_text(encoding="utf-8").strip().splitlines()[0].strip()
+    suffix = "_" + ver.replace(".", "_")
+
+    m51_sys = Path(m51["system"])
+    m51_prd = Path(m51.get("product", ""))
+
+    # Copy M51 stock mapping CIL & compat CIL
+    copies = [
+        (m51_sys / f"system/etc/selinux/mapping/{ver}.cil", work_dir / f"system/system/etc/selinux/mapping/{ver}.cil"),
+        (m51_sys / f"system/etc/selinux/mapping/{ver}.compat.cil", work_dir / f"system/system/etc/selinux/mapping/{ver}.compat.cil"),
+        (m51_sys / f"system/system_ext/etc/selinux/mapping/{ver}.cil", work_dir / f"system/system/system_ext/etc/selinux/mapping/{ver}.cil"),
+        (m51_sys / f"system/system_ext/etc/selinux/mapping/{ver}.compat.cil", work_dir / f"system/system/system_ext/etc/selinux/mapping/{ver}.compat.cil"),
+        (m51_prd / f"etc/selinux/mapping/{ver}.cil", work_dir / f"product/etc/selinux/mapping/{ver}.cil"),
+    ]
+    mappings: list[Path] = []
+    for src, dst in copies:
+        if src.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            if dst.name == f"{ver}.cil":
+                mappings.append(dst)
+
+    # Collect all defined typeattributes across all CIL files
+    cil_dirs = [
+        work_dir / "system/system/etc/selinux",
+        work_dir / "system/system/system_ext/etc/selinux",
+        work_dir / "product/etc/selinux",
+        work_dir / "vendor/etc/selinux",
+        work_dir / "odm/etc/selinux",
+    ]
+    declared_attrs: set[str] = set()
+    for d in cil_dirs:
+        if not d.is_dir():
+            continue
+        for cil in d.rglob("*.cil"):
+            for m in re.finditer(r"^\(typeattribute\s+([A-Za-z0-9_]+)\)", cil.read_text(encoding="utf-8", errors="ignore"), re.MULTILINE):
+                declared_attrs.add(m.group(1))
+
+    # Append vendor & plat allow rules first so types/attributes are accounted for
+    vendor_cil = work_dir / "vendor/etc/selinux/vendor_sepolicy.cil"
+    v_txt = vendor_cil.read_text(encoding="utf-8")
+    extra_vendor_rules = [
+        "(allow vaultkeeperd block_device (lnk_file (read getattr open)))",
+        "(allow keystore hal_keymaster_default (binder (call transfer)))",
+        "(allow hal_keymaster_default keystore (binder (transfer)))",
+        "(allow surfaceflinger kgsl_device (chr_file (ioctl read write getattr lock append map open watch watch_reads)))",
+        "(allow surfaceflinger gpu_device (chr_file (ioctl read write getattr lock append map open watch watch_reads)))",
+        "(allow surfaceflinger ion_device (chr_file (ioctl read write getattr lock append map open watch watch_reads)))",
+        "(allow surfaceflinger vendor_sysfs_kgsl (dir (ioctl read getattr lock open watch watch_reads search)))",
+        "(allow surfaceflinger vendor_sysfs_kgsl (file (ioctl read write getattr lock map open watch watch_reads)))",
+        "(allow surfaceflinger vendor_sysfs_kgsl (lnk_file (ioctl read getattr lock map open watch watch_reads)))",
+        "(allow hal_camera_default kgsl_device (chr_file (ioctl read write getattr lock append map open watch watch_reads)))",
+        "(allow hal_camera_default gpu_device (chr_file (ioctl read write getattr lock append map open watch watch_reads)))",
+        "(allow hal_camera_default ion_device (chr_file (ioctl read write getattr lock append map open watch watch_reads)))",
+        "(allow hal_camera_default vendor_sysfs_kgsl (dir (ioctl read getattr lock open watch watch_reads search)))",
+        "(allow hal_camera_default vendor_sysfs_kgsl (file (ioctl read write getattr lock map open watch watch_reads)))",
+        f"(allow system_app{suffix} logpersistd_logging_prop{suffix} (property_service (set)))",
+        f"(allow system_app{suffix} logd_prop{suffix} (property_service (set)))",
+        "(allow samsungpowersoundplay audio_service (service_manager (find)))",
+        "(allow samsungpowersoundplay audioserver (binder (call transfer)))",
+        "(allow audioserver samsungpowersoundplay (binder (transfer)))",
+    ]
+    for r in extra_vendor_rules:
+        if r not in v_txt:
+            v_txt += "\n" + r
+    vendor_cil.write_text(v_txt + "\n", encoding="utf-8", newline="\n")
+
+    plat_cil = work_dir / "system/system/etc/selinux/plat_sepolicy.cil"
+    p_txt = plat_cil.read_text(encoding="utf-8")
+    for r in (
+        "(allow system_app logpersistd_logging_prop (property_service (set)))",
+        "(allow system_app logd_prop (property_service (set)))",
+    ):
+        if r not in p_txt:
+            p_txt += "\n" + r
+
+    # Restore /dev/ion and /dev/kgsl* contexts + ION access rules
+    plat_fc = work_dir / "system/system/etc/selinux/plat_file_contexts"
+    fc_txt = plat_fc.read_text(encoding="utf-8")
+    if "/dev/kgsl-3d0" not in fc_txt:
+        fc_txt += (
+            "\n/dev/kgsl-3d0            u:object_r:gpu_device:s0\n"
+            "/dev/kgsl                u:object_r:gpu_device:s0\n"
+            "/dev/kgsl-[0-9a-z]*      u:object_r:gpu_device:s0\n"
+            "/dev/ion                 u:object_r:ion_device:s0\n"
+            "/dev/genlock             u:object_r:gpu_device:s0\n"
+        )
+        plat_fc.write_text(fc_txt, encoding="utf-8", newline="\n")
+
+    if "(type ion_device)" in p_txt and "leviathan_ion_" not in p_txt:
+        def _has_dom(dom: str) -> bool:
+            return bool(re.search(rf"^\((?:type|typeattribute)\s+{re.escape(dom)}\)", p_txt, re.MULTILINE))
+
+        ion_r = [
+            d for d in (
+                "hal_gatekeeper", "gatekeeperd", "hal_keymaster", "hal_keymint_server", "hal_authgraph_server",
+                "hal_audio", "hal_fingerprint", "fingerprintd", "hal_face", "hal_neuralnetworks_server",
+                "hal_codec2_server", "hal_codec2_client", "hal_graphics_allocator", "hal_graphics_composer",
+                "gpuservice", "surfaceflinger", "system_server", "zygote", "mediaserver", "dumpstate", "rs",
+                "bufferhubd", "fwk_bufferhub",
+            ) if _has_dom(d)
+        ]
+        ion_rw = [
+            d for d in (
+                "hal_camera", "cameraserver", "hal_drm", "hal_cas", "hal_omx_server", "bootanim", "adbd", "shell",
+            ) if _has_dom(d)
+        ]
+        if ion_r:
+            p_txt += f"\n(typeattribute leviathan_ion_r)\n(typeattributeset leviathan_ion_r ({' '.join(ion_r)}))\n(allow leviathan_ion_r ion_device (chr_file (getattr open read ioctl lock map watch watch_reads)))\n"
+        if ion_rw:
+            p_txt += f"(typeattribute leviathan_ion_rw)\n(typeattributeset leviathan_ion_rw ({' '.join(ion_rw)}))\n(allow leviathan_ion_rw ion_device (chr_file (getattr open read write append ioctl lock map watch watch_reads)))\n"
+        if _has_dom("appdomain") and _has_dom("isolated_app_all"):
+            p_txt += "(typeattribute leviathan_ion_app)\n(typeattributeset leviathan_ion_app (and (appdomain) (not (isolated_app_all))))\n(allow leviathan_ion_app ion_device (chr_file (getattr open read ioctl lock map watch watch_reads)))\n"
+    plat_cil.write_text(p_txt + "\n", encoding="utf-8", newline="\n")
+
+    # Add vendor file_context for our AIDL vibrator binary
+    vfc = work_dir / "vendor/etc/selinux/vendor_file_contexts"
+    if vfc.exists():
+        vfc_txt = vfc.read_text(encoding="utf-8")
+        if "android\\.hardware\\.vibrator-service\\.m51" not in vfc_txt:
+            vfc_txt += "\n/(vendor|system/vendor)/bin/hw/android\\.hardware\\.vibrator-service\\.m51   u:object_r:hal_vibrator_default_exec:s0\n"
+            vfc.write_text(vfc_txt, encoding="utf-8", newline="\n")
+
+    # Prune undefined versioned typeattributes from copied 30.0.cil mappings (looping until secilc or clean)
+    for mp in mappings:
+        m_txt = mp.read_text(encoding="utf-8")
+        used = set(re.findall(rf"\(expandtypeattribute\s+\(([a-z0-9_]+{re.escape(suffix)})\)", m_txt))
+        removed = [a for a in sorted(used) if a not in declared_attrs]
+        if removed:
+            rem_set = set(removed)
+            lines = [
+                ln for ln in m_txt.splitlines()
+                if not (
+                    re.match(rf"^\(expandtypeattribute\s+\(([a-z0-9_]+)\)", ln)
+                    and re.match(rf"^\(expandtypeattribute\s+\(([a-z0-9_]+)\)", ln).group(1) in rem_set
+                )
+                and not (
+                    re.match(rf"^\(typeattributeset\s+([a-z0-9_]+)\s+", ln)
+                    and re.match(rf"^\(typeattributeset\s+([a-z0-9_]+)\s+", ln).group(1) in rem_set
+                )
+            ]
+            mp.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            print(f"  Pruned {len(removed)} orphaned {suffix} attributes in {mp.name}")
+
+    # Compile-check entire SELinux CIL policy using secilc
+    cil_inputs = [
+        plat_cil,
+        work_dir / f"system/system/etc/selinux/mapping/{ver}.cil",
+        work_dir / f"system/system/etc/selinux/mapping/{ver}.compat.cil",
+        work_dir / "system/system/system_ext/etc/selinux/system_ext_sepolicy.cil",
+        work_dir / f"system/system/system_ext/etc/selinux/mapping/{ver}.cil",
+        work_dir / f"system/system/system_ext/etc/selinux/mapping/{ver}.compat.cil",
+        work_dir / "product/etc/selinux/product_sepolicy.cil",
+        work_dir / f"product/etc/selinux/mapping/{ver}.cil",
+        work_dir / "vendor/etc/selinux/plat_pub_versioned.cil",
+        work_dir / "vendor/etc/selinux/vendor_sepolicy.cil",
+        work_dir / "odm/etc/selinux/odm_sepolicy.cil",
+    ]
+    existing_cils = [str(p) for p in cil_inputs if p.exists()]
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(
+            ["secilc", "-m", "-M", "true", "-N", "-G", "-c", "30", "-o", f"{td}/sepolicy", "-f", f"{td}/fc", *existing_cils],
+            check=True,
+        )
+    print(f"  [PASS] secilc compiled combined SELinux policy ({len(existing_cils)} CIL files)!")
+
+
+def apply_dfe_erofs_fstab_and_init(work_dir: Path, m51_sys_dir: Path) -> None:
+    print("Applying Always-Decrypted (DFE) + EROFS fstab + Keymaster/stune/ueventd init fixes...")
+
+    # 1. Strip encryption & AVB across ALL vendor/etc/fstab* and configure EROFS logical mounts
+    for fstab in sorted((work_dir / "vendor/etc").glob("fstab*")):
+        if not fstab.is_file():
+            continue
+        txt = fstab.read_text(encoding="utf-8")
+        if fstab.name in ("fstab.ramplus", "fstab.emmc"):
+            txt = re.sub(r"zramsize=[^,\s]+", "zramsize=0", txt)
+
+        # Strip encryption options cleanly
+        for pat in (
+            r",?fileencryption=[^,\s]+",
+            r",?metadata_encryption=[^,\s]+",
+            r",?keydirectory=[^,\s]+",
+            r",?forceencrypt=[^,\s]+",
+            r",?forcefde=[^,\s]+",
+            r",?avb(?:=[^,\s]+)?",
+            r",?avb_keys=[^,\s]+",
+        ):
+            txt = re.sub(pat, "", txt)
+        txt = re.sub(r",{2,}", ",", txt)
+        txt = re.sub(r",([ \t]*(?:\n|$))", r"\1", txt)
+
+        if fstab.name in ("fstab.default", "fstab.qcom"):
+            lines = txt.splitlines()
+            out_lines: list[str] = []
+            added_erofs = False
+            logical_mounts = ("system", "product", "vendor", "odm")
+            for ln in lines:
+                stripped = ln.strip()
+                first_col = stripped.split()[0] if stripped and not stripped.startswith("#") else ""
+                if first_col in logical_mounts:
+                    if not added_erofs:
+                        for part in logical_mounts:
+                            out_lines.append(f"{part}\t/{part}\terofs\tro\twait,logical,first_stage_mount")
+                        added_erofs = True
+                    # Keep ext4 fallback right after erofs
+                    if "ext4" in stripped or "f2fs" in stripped:
+                        out_lines.append(ln)
+                else:
+                    out_lines.append(ln)
+            txt = "\n".join(out_lines) + "\n"
+
+        fstab.write_text(txt, encoding="utf-8", newline="\n")
+
+    # 2. init.rc: Keymaster 4.0 + /dev/kgsl + /dev/stune + task_profiles
+    init_rc = work_dir / "system/system/etc/init/hw/init.rc"
+    itxt = init_rc.read_text(encoding="utf-8")
+    for old_ln, new_ln in (
+        ("exec - system system -- /system/bin/vdc keymaster earlyBootEnded", "# exec - system system -- /system/bin/vdc keymaster earlyBootEnded"),
+        ("wait_for_prop keystore.module_hash.sent true", "setprop keystore.module_hash.sent true"),
+        ("start odsign", "# start odsign"),
+        ("wait_for_prop odsign.key.done 1", "setprop odsign.key.done 1"),
+        ("wait_for_prop odsign.verification.done 1", "setprop odsign.verification.done 1"),
+    ):
+        itxt = itxt.replace(old_ln, new_ln)
+
+    itxt = "\n".join(ln for ln in itxt.splitlines() if "ro.hwui.use_vulkan" not in ln) + "\n"
+
+    if "chmod 0666 /dev/kgsl-3d0" not in itxt:
+        gpu_block = (
+            "on init\n"
+            "    chmod 0666 /dev/kgsl-3d0\n"
+            "    chown system graphics /dev/kgsl-3d0\n"
+            "    restorecon /dev/kgsl-3d0\n"
+            "    chmod 0666 /dev/kgsl\n"
+            "    chown system graphics /dev/kgsl\n"
+            "    restorecon /dev/kgsl\n"
+            "    chmod 0664 /dev/ion\n"
+            "    chown system system /dev/ion\n"
+            "    restorecon /dev/ion"
+        )
+        itxt = itxt.replace("on init", gpu_block, 1)
+
+    if "/dev/stune/foreground" not in itxt:
+        stune_block = (
+            "    mkdir /dev/socket/ot-daemon 0770 thread_network thread_network\n\n"
+            "    # Create energy-aware scheduler tuning nodes\n"
+            "    mkdir /dev/stune/foreground\n"
+            "    mkdir /dev/stune/background\n"
+            "    mkdir /dev/stune/top-app\n"
+            "    mkdir /dev/stune/rt\n"
+            "    chown system system /dev/stune\n"
+            "    chown system system /dev/stune/foreground\n"
+            "    chown system system /dev/stune/background\n"
+            "    chown system system /dev/stune/top-app\n"
+            "    chown system system /dev/stune/rt\n"
+            "    chown system system /dev/stune/tasks\n"
+            "    chown system system /dev/stune/foreground/tasks\n"
+            "    chown system system /dev/stune/background/tasks\n"
+            "    chown system system /dev/stune/top-app/tasks\n"
+            "    chown system system /dev/stune/rt/tasks\n"
+            "    chown system system /dev/stune/cgroup.procs\n"
+            "    chown system system /dev/stune/foreground/cgroup.procs\n"
+            "    chown system system /dev/stune/background/cgroup.procs\n"
+            "    chown system system /dev/stune/top-app/cgroup.procs\n"
+            "    chown system system /dev/stune/rt/cgroup.procs\n"
+            "    chmod 0664 /dev/stune/tasks\n"
+            "    chmod 0664 /dev/stune/foreground/tasks\n"
+            "    chmod 0664 /dev/stune/background/tasks\n"
+            "    chmod 0664 /dev/stune/top-app/tasks\n"
+            "    chmod 0664 /dev/stune/rt/tasks\n"
+            "    chmod 0664 /dev/stune/cgroup.procs\n"
+            "    chmod 0664 /dev/stune/foreground/cgroup.procs\n"
+            "    chmod 0664 /dev/stune/background/cgroup.procs\n"
+            "    chmod 0664 /dev/stune/top-app/cgroup.procs\n"
+            "    chmod 0664 /dev/stune/rt/cgroup.procs\n\n"
+            "    mkdir /dev/stune/audio-app\n"
+            "    chown system system /dev/stune/audio-app\n"
+            "    chown system system /dev/stune/audio-app/tasks\n"
+            "    chmod 0664 /dev/stune/audio-app/tasks\n\n"
+            "    mkdir /dev/stune/camera-daemon\n"
+            "    chown system system /dev/stune/camera-daemon\n"
+            "    chown system system /dev/stune/camera-daemon/tasks\n"
+            "    chown system system /dev/stune/camera-daemon/cgroup.procs\n"
+            "    chmod 0664 /dev/stune/camera-daemon/tasks\n"
+            "    chmod 0664 /dev/stune/camera-daemon/cgroup.procs\n\n"
+            "    mkdir /dev/stune/nnapi-hal\n"
+            "    chown system system /dev/stune/nnapi-hal\n"
+            "    chown system system /dev/stune/nnapi-hal/tasks\n"
+            "    chown system system /dev/stune/nnapi-hal/cgroup.procs\n"
+            "    chmod 0664 /dev/stune/nnapi-hal/tasks\n"
+            "    chmod 0664 /dev/stune/nnapi-hal/cgroup.procs\n"
+            "    write /dev/stune/nnapi-hal/schedtune.boost 1\n"
+            "    write /dev/stune/nnapi-hal/schedtune.prefer_idle 1"
+        )
+        if "mkdir /dev/socket/ot-daemon" in itxt:
+            itxt = itxt.replace("    mkdir /dev/socket/ot-daemon 0770 thread_network thread_network", stune_block, 1)
+        else:
+            itxt = itxt.replace("on early-init", "on early-init\n" + stune_block, 1)
+
+    init_rc.write_text(itxt, encoding="utf-8", newline="\n")
+
+    for tp_name in ("cgroups_28.json", "cgroups_29.json", "cgroups_30.json", "task_profiles_28.json", "task_profiles_29.json", "task_profiles_30.json"):
+        src_tp = m51_sys_dir / "system/etc/task_profiles" / tp_name
+        if src_tp.exists():
+            dst_tp = work_dir / "system/system/etc/task_profiles" / tp_name
+            dst_tp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_tp, dst_tp)
+
+    sf_rc = work_dir / "system/system/etc/init/surfaceflinger.rc"
+    if sf_rc.exists() and "chmod 0666 /dev/kgsl-3d0" not in sf_rc.read_text(encoding="utf-8"):
+        sf_rc.write_text(
+            sf_rc.read_text(encoding="utf-8")
+            + "\non early-boot\n    chmod 0666 /dev/kgsl-3d0\n    chown system graphics /dev/kgsl-3d0\n    restorecon /dev/kgsl-3d0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+    nfc_rc = work_dir / "system/system/etc/init/nfc_persist.rc"
+    nfc_rc.write_text(
+        "on boot\n"
+        "    setprop persist.device_config.nfc.nfc_default_on false\n"
+        "    setprop persist.device_config.nfc.nfc_state_change_during_boot_completed_enabled false\n\n"
+        "on property:sys.boot_completed=1\n"
+        '    exec_background - system system -- /system/bin/sh -c "if [ \\"$(settings get global nfc_on 2>/dev/null)\\" = \\"0\\" ]; then svc nfc disable; fi"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # 3. ueventd.rc (system + vendor) + camera sysfs diff
+    sys_uev = work_dir / "system/system/etc/ueventd.rc"
+    if sys_uev.exists():
+        u_txt = sys_uev.read_text(encoding="utf-8")
+        if "import /vendor/ueventd.rc" not in u_txt:
+            u_txt = "import /vendor/ueventd.rc\n" + u_txt
+        if "/dev/kgsl-3d0" not in u_txt:
+            u_txt += (
+                "\n# Qualcomm SM7150 Core Hardware Nodes\n"
+                "/dev/kgsl                 0666   system     system\n"
+                "/dev/kgsl-3d0             0666   system     graphics\n"
+                "/dev/ion                  0664   system     system\n"
+                "/dev/qseecom              0660   system     drmrpc\n"
+                "/dev/adsprpc-smd          0664   system     system\n"
+                "/dev/adsprpc-smd-secure   0664   system     system\n"
+                "/dev/msm_rotator          0660   system     graphics\n"
+                "/dev/hw_random            0660   system     system\n"
+                "/dev/media*               0660   system     camera\n"
+                "/dev/v4l-subdev*          0660   system     camera\n"
+                "/dev/video*               0660   system     camera\n"
+            )
+        sys_uev.write_text(u_txt, encoding="utf-8", newline="\n")
+
+    vnd_uev = work_dir / "vendor/ueventd.rc"
+    cam_diff = (M51_RES_DIR / "camera/ueventd.rc.diff").read_text(encoding="utf-8")
+    if vnd_uev.exists() and "SVC_rear_module" not in vnd_uev.read_text(encoding="utf-8"):
+        vnd_uev.write_text(vnd_uev.read_text(encoding="utf-8") + "\n" + cam_diff, encoding="utf-8", newline="\n")
+        vnd_etc_uev = work_dir / "vendor/etc/ueventd.rc"
+        vnd_etc_uev.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(vnd_uev, vnd_etc_uev)
+
+
+def apply_props_and_floating_features(work_dir: Path) -> None:
+    print("Applying build.prop & floating_feature.xml adaptations...")
+    sys_prop = work_dir / "system/system/build.prop"
+    prd_prop = work_dir / "product/etc/build.prop"
+    vnd_prop = work_dir / "vendor/build.prop"
+    vnd_def_prop = work_dir / "vendor/default.prop"
+    odm_prop = work_dir / "odm/etc/build.prop"
+
+    # Always Decrypted (DFE) + remove FRP
+    _set_prop(sys_prop, "ro.crypto.state", "unencrypted")
+    _set_prop(sys_prop, "ro.crypto.type", "none")
+    _set_prop(sys_prop, "ro.frp.pst", None)
+    _set_prop(vnd_prop, "ro.crypto.state", "unencrypted")
+    _set_prop(vnd_prop, "ro.crypto.type", "none")
+    _set_prop(vnd_prop, "ro.crypto.override", "false")
+    _set_prop(vnd_prop, "ro.frp.pst", None)
+    if vnd_def_prop.exists():
+        _set_prop(vnd_def_prop, "ro.frp.pst", None)
+    if odm_prop.exists():
+        _set_prop(odm_prop, "ro.frp.pst", None)
+
+    # M51 Display, SkiaGL blur, Edge Lighting, Dexopt, RIL, Emulated Storage, Audio & Media
+    sys_updates = {
+        "ro.build.version.oneui": "90500",
+        "ro.build.version.sep": "180500",
+        "ro.factory.model": "SM-A715F",
+        "ro.netflix.bsp_rev": "Q7250-19133-1",
+        "media.extractor.sec.pcm-32bit": None,
+        "ro.sf.blurs_are_expensive": None,
+        "debug.renderengine.backend": None,
+        "debug.egl.hw": "1",
+        "debug.sf.hw": "1",
+        "ro.hwui.use_vulkan": "false",
+        "debug.hwui.renderer": "skiagl",
+        "ro.surface_flinger.supports_background_blur": "1",
+        "persist.sys.unica.nativeblur": "true",
+        "renderthread.skia.reduceopstasksplitting": "true",
+        "ro.surface_flinger.max_frame_buffer_acquired_buffers": "2",
+        "persist.sys.scrollingcache": "3",
+        "sys.sysctl.swappiness": "100",
+        "dalvik.vm.dex2oat-threads": "6",
+        "dalvik.vm.boot-dex2oat-threads": "8",
+        "dalvik.vm.dex2oat-cpu-set": "0,1,2,3,4,5,6,7",
+        "dalvik.vm.boot-dex2oat-cpu-set": "0,1,2,3,4,5,6,7",
+        "dalvik.vm.dex2oat64.enabled": "true",
+        "media.stagefright.thumbnail.prefer_hw_codecs": "true",
+    }
+    for k, v in sys_updates.items():
+        _set_prop(sys_prop, k, v)
+
+    _set_prop(prd_prop, "ro.build.version.oneui", "90500")
+    _set_prop(prd_prop, "ro.build.version.sep", "180500")
+
+    vnd_updates = {
+        "ro.build.version.oneui": "90500",
+        "ro.build.version.sep": "180500",
+        "ro.crypto.dm_default_key.options_format.version": "2",
+        "ro.crypto.volume.metadata.method": "dm-default-key",
+        "ro.crypto.volume.options": "::v2",
+        "ro.security.ese.cosname": "JCOP4.0_0050534A",
+        "vendor.audio.offload.buffer.size.kb": "256",
+        "debug.sf.latch_unsignaled": "1",
+        "vendor.display.disable_excl_rect_partial_fb": "1",
+        "vendor.display.use_smooth_motion": "0",
+        "debug.sf.enable_advanced_sf_phase_offset": "0",
+        "vendor.display.disable_offline_rotator": "1",
+        "vendor.display.enable_async_powermode": "0",
+        "vendor.display.enable_early_wakeup": "0",
+        "external_storage.projid.enabled": "1",
+        "external_storage.casefold.enabled": "1",
+        "external_storage.sdcardfs.enabled": "0",
+        "persist.sys.fuse.passthrough.enable": "true",
+        "dalvik.vm.dex2oat64.enabled": "true",
+        "debug.egl.hw": "1",
+        "debug.sf.hw": "1",
+        "ro.hwui.use_vulkan": "false",
+        "debug.hwui.renderer": "skiagl",
+        "ro.surface_flinger.supports_background_blur": "1",
+        "persist.sys.unica.nativeblur": "true",
+        "renderthread.skia.reduceopstasksplitting": "true",
+        "ro.surface_flinger.max_frame_buffer_acquired_buffers": "2",
+        "sys.sysctl.swappiness": "100",
+        "ro.sf.blurs_are_expensive": None,
+        "debug.renderengine.backend": None,
+        "media.stagefright.thumbnail.prefer_hw_codecs": "true",
+    }
+    for k, v in vnd_updates.items():
+        _set_prop(vnd_prop, k, v)
+
+    # Preserve ALL S26U AI/Bixby/Search Intelligence/Gallery features while setting M51 HW & AI/NowBrief flags
+    ff_updates = {
+        "SEC_FLOATING_FEATURE_AUDIO_CONFIG_RECORDALIVE_LIB_VERSION": "07010",
+        "SEC_FLOATING_FEATURE_COMMON_CONFIG_MDNIE_MODE": "62481",
+        "SEC_FLOATING_FEATURE_DVFSAPP_CONFIG_DVFS_POLICY_FILENAME": "dvfs_policy_sm7150_xx",
+        "SEC_FLOATING_FEATURE_DVFSAPP_CONFIG_SSRM_POLICY_FILENAME": "siop_m51_sm7150",
+        "SEC_FLOATING_FEATURE_BIOAUTH_CONFIG_FINGERPRINT_FEATURE": "google_touch_side,settings=3,navi=1",
+        "SEC_FLOATING_FEATURE_LCD_CONFIG_COLOR_WEAKNESS_SOLUTION": "3",
+        "SEC_FLOATING_FEATURE_LCD_CONFIG_CONTROL_AUTO_BRIGHTNESS": "3",
+        "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_DEFAULT_REFRESH_RATE": "60",
+        "SEC_FLOATING_FEATURE_LCD_CONFIG_HFR_MODE": "0",
+        "SEC_FLOATING_FEATURE_LCD_SUPPORT_MDNIE_HW": "TRUE",
+        "SEC_FLOATING_FEATURE_LCD_SUPPORT_EXTRA_BRIGHTNESS": "TRUE",
+        "SEC_FLOATING_FEATURE_RIL_CONFIG_SOLUTIONS": "onebinary embms_qc",
+        "SEC_FLOATING_FEATURE_COMMON_CONFIG_AI_VERSION": "20263",
+        "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_PERSONALIZED_DATA_CORE": "TRUE",
+        "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_AI_BRIEF_FOR_UT": "TRUE",
+        "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_NOW_BRIEF": "TRUE",
+        "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_SMART_SUGGESTIONS_WIDGET": "TRUE",
+        "SEC_FLOATING_FEATURE_SYSTEMUI_SUPPORT_BRIEF_NOTIFICATION": "TRUE",
+        "SEC_FLOATING_FEATURE_GENAI_CONFIG_LLM_VERSION": "1.70",
+        "SEC_FLOATING_FEATURE_MSCH_SUPPORT_NLSEARCH": "TRUE",
+        "SEC_FLOATING_FEATURE_COMMON_SUPPORT_APP_LOCK": "TRUE",
+        "SEC_FLOATING_FEATURE_FRAMEWORK_SUPPORT_APP_LOCK": "TRUE",
+        "SEC_FLOATING_FEATURE_LOCKSCREEN_CONFIG_WALLPAPER_STYLE": "VIDEO,COVER_MP4,BLOOM",
+        "SEC_FLOATING_FEATURE_COMMON_CONFIG_WALLPAPER_STYLE": "BLOOM",
+        "SEC_FLOATING_FEATURE_LOCKSCREEN_SUPPORT_WALLPAPER_EFFECT": "TRUE",
+        "SEC_FLOATING_FEATURE_LOCKSCREEN_SUPPORT_DEPTH_EFFECT": "TRUE",
+        "SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_3D_SURFACE_TRANSITION": "TRUE",
+        "SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_3D_SURFACE_TRANSITION_FLAG": "TRUE",
+        "SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_CAPTURED_BLUR": "TRUE",
+        "SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_PARTIAL_BLUR": "TRUE",
+    }
+    for ff in (work_dir / "system/system/etc/floating_feature.xml", work_dir / "vendor/etc/floating_feature.xml"):
+        if not ff.exists():
+            continue
+        for k, v in ff_updates.items():
+            _set_floating_feature(ff, k, v)
+        ET.parse(ff)
+
+
+def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) -> None:
+    print("Adapting Camera, Audio, Codecs, DVFS/Perf & GenUI permissions...")
+
+    # Camera feature XML
+    cam_xml = work_dir / "system/system/cameradata/camera-feature.xml"
+    cam_xml.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(M51_RES_DIR / "camera/camera-feature.xml", cam_xml)
+    ET.parse(cam_xml)
+
+    # Copy any M51-specific camera helper libs from M51 stock system if absent in S26U
+    for clib in (
+        "liblow_light_hdr.arcsoft.so",
+        "libhigh_dynamic_range.arcsoft.so",
+        "libhumantracking.arcsoft.so",
+        "libhumantracking_util.camera.samsung.so",
+        "libveengine.arcsoft.so",
+    ):
+        dst = work_dir / "system/system/lib64" / clib
+        if not dst.exists():
+            for cand in (m51_sys_dir / "system/lib64" / clib, m51_sys_dir / "lib64" / clib):
+                if cand.exists():
+                    shutil.copy2(cand, dst)
+                    break
+
+    # Codecs: remove legacy OMX AVC + patch c2 seccomp policy
+    for mf in (work_dir / "vendor/etc").glob("media_codecs*.xml"):
+        txt = mf.read_text(encoding="utf-8")
+        new_txt = re.sub(
+            r'\s*<MediaCodec\s+name="OMX\.qcom\.video\.decoder\.avc(?:\.secure)?"[^>]*>.*?</MediaCodec>',
+            "",
+            txt,
+            flags=re.DOTALL,
+        )
+        if new_txt != txt:
+            mf.write_text(new_txt, encoding="utf-8", newline="\n")
+            ET.parse(mf)
+
+    c2_pol = work_dir / "vendor/etc/seccomp_policy/samsung.software.media.c2-base-policy"
+    if c2_pol.exists():
+        c2_pol.write_text(c2_pol.read_text(encoding="utf-8").replace("mremap: arg3 == 3", "mremap: 1"), encoding="utf-8")
+
+    # Audio mixer volume boost 85 -> 90
+    for mp in (work_dir / "vendor/etc").glob("mixer_paths*.xml"):
+        txt = mp.read_text(encoding="utf-8")
+        new_txt = re.sub(
+            r'(<ctl\s+name="WSA_RX[01]\s+Digital Volume"[^>]*\bvalue=")[^"]*(")',
+            r'\g<1>90\2',
+            txt,
+        )
+        if new_txt != txt:
+            mp.write_text(new_txt, encoding="utf-8", newline="\n")
+            ET.parse(mp)
+
+    # GenUI permissions for SystemUI + AODService Now Brief cards
+    sysui_perm = work_dir / "system/system/system_ext/etc/permissions/com.android.systemui.xml"
+    if sysui_perm.exists():
+        pt = sysui_perm.read_text(encoding="utf-8")
+        if "BIND_GENUI_SERVICE" not in pt:
+            pt = pt.replace(
+                '<privapp-permissions package="com.android.systemui">',
+                '<privapp-permissions package="com.android.systemui">\n        <permission name="com.samsung.android.smartsuggestions.permission.BIND_GENUI_SERVICE"/>',
+                1,
+            )
+            sysui_perm.write_text(pt, encoding="utf-8", newline="\n")
+            ET.parse(sysui_perm)
+
+    aod_perm = work_dir / "system/system/etc/permissions/privapp-permissions-com.samsung.android.app.aodservice.xml"
+    if aod_perm.exists():
+        at = aod_perm.read_text(encoding="utf-8")
+        if "BIND_GENUI_SERVICE" not in at:
+            at = at.replace(
+                '<privapp-permissions package="com.samsung.android.app.aodservice">',
+                '<privapp-permissions package="com.samsung.android.app.aodservice">\n'
+                '        <permission name="com.samsung.android.smartsuggestions.permission.BIND_GENUI_SERVICE"/>\n'
+                '        <permission name="com.samsung.android.smartsuggestions.search.permission.READ"/>\n'
+                '        <permission name="com.samsung.android.smartsuggestions.search.permission.WRITE"/>\n'
+                '        <permission name="com.samsung.android.smartsuggestions.search.permission.UPDATE_INDEX"/>',
+                1,
+            )
+            aod_perm.write_text(at, encoding="utf-8", newline="\n")
+            ET.parse(aod_perm)
+
+    # Perf & Hyper tuning
+    perf_xml = work_dir / "vendor/etc/perf/perfboostsconfig.xml"
+    if perf_xml.exists():
+        tree = ET.parse(perf_xml)
+        pb = tree.getroot().find("PerfBoost")
+        if pb is not None and not any(c.get("Id") == "0x00001087" and c.get("Target") == "msmsteppe" for c in pb.findall("Config")):
+            cfg = ET.Element("Config", {
+                "Id": "0x00001087",
+                "Type": "1",
+                "Enable": "true",
+                "Timeout": "0",
+                "Target": "msmsteppe",
+                "Resources": "0x40800000, 1324, 0x40800100, 1248",
+            })
+            pb.append(cfg)
+            tree.write(perf_xml, encoding="utf-8", xml_declaration=True)
+
+    hyper_json = work_dir / "vendor/etc/hyper/config_vendor.json"
+    if hyper_json.exists():
+        data = json.loads(hyper_json.read_text(encoding="utf-8"))
+        changed = False
+        for hint in data.get("Hints", []):
+            if hint.get("Hint") == "IMS_VIDEO_ENGINE_AI_SCALER":
+                for res in hint.get("ResoureList", []):
+                    if res.get("Resource") == "GPUMaxFreq" and res.get("Value") == "377":
+                        res["Value"] = "700"
+                        changed = True
+        if changed:
+            hyper_json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    # Remove only crashing non-M51 SoC shims (sbauth if missing in M51 + QCC telemetry)
+    if not (m51_sys_dir / "system/bin/sbauth").exists():
+        (work_dir / "system/system/bin/sbauth").unlink(missing_ok=True)
+        (work_dir / "system/system/etc/init/sbauth.rc").unlink(missing_ok=True)
+
+    for rel in (
+        "system/system/system_ext/app/QCC",
+        "system/system/system_ext/bin/qccsyshal@1.2-service",
+        "system/system/system_ext/bin/qccsyshal_aidl-service",
+        "system/system/system_ext/etc/init/vendor.qti.hardware.qccsyshal@1.2-service.rc",
+        "system/system/system_ext/etc/init/vendor.qti.qccsyshal_aidl-service.rc",
+        "system/system/system_ext/etc/permissions/com.qti.qcc.vendor_qcc.xml",
+    ):
+        p = work_dir / rel
+        if p.is_dir():
+            shutil.rmtree(p)
+        elif p.exists():
+            p.unlink()
+
+
+def adapt_product_rro(work_dir: Path, tmp_dir: Path, tools_dir: Path | None) -> None:
+    print("Adapting product RRO overlays for SM-M515F display/cutout/power...")
+    cert, pk8, _ = ensure_platform_keys(tmp_dir / "keys")
+    overlay_dir = work_dir / "product/overlay"
+    if not overlay_dir.is_dir():
+        return
+
+    fw_res = work_dir / "system/system/framework/framework-res.apk"
+    if fw_res.exists():
+        from smali_utils import get_apktool_cmd, run
+        run(get_apktool_cmd(tools_dir) + ["if", str(fw_res)])
+
+    src_id = "m3qxxx"
+    dst_id = "m51nsxx"
+    for rro in sorted(overlay_dir.glob(f"*{src_id}*.apk")):
+        dec = tmp_dir / "rro_dec" / rro.stem
+        decode_target(rro, dec, tools_dir=tools_dir, no_res=False)
+        yml = dec / "apktool.yml"
+        if yml.exists():
+            yml.write_text(yml.read_text(encoding="utf-8").replace(src_id, dst_id), encoding="utf-8", newline="\n")
+        man = dec / "AndroidManifest.xml"
+        if man.exists():
+            man.write_text(man.read_text(encoding="utf-8").replace(src_id, dst_id), encoding="utf-8", newline="\n")
+
+        if rro.name.startswith("framework-res"):
+            res_dst = dec / "res"
+            shutil.rmtree(res_dst, ignore_errors=True)
+            shutil.copytree(M51_RES_DIR / "overlay", res_dst)
+
+        new_rro = overlay_dir / rro.name.replace(src_id, dst_id)
+        build_target(dec, new_rro, tools_dir=tools_dir, api=36)
+        aligned = new_rro.with_suffix(".aligned.apk")
+        subprocess.run(["zipalign", "-f", "-p", "4", str(new_rro), str(aligned)], check=True)
+        shutil.move(str(aligned), str(new_rro))
+        sign_apk(new_rro, cert, pk8)
+        rro.unlink()
+        shutil.rmtree(dec, ignore_errors=True)
+        print(f"  [+] Built & signed {new_rro.name}")
+
+
+def adapt_all(
+    layout_path: Path,
+    work_dir: Path,
+    tmp_dir: Path,
+    tools_dir: Path | None = None,
+    move_stage: bool = False,
+) -> None:
+    layout = json.loads(layout_path.read_text(encoding="utf-8"))
+    m51_sys_dir = Path(layout["m51"]["system"])
+    stage_work_dir(layout, work_dir, move_mode=move_stage)
+    install_vndk_v30(work_dir, m51_sys_dir)
+    install_m51_aidl_vibrator(work_dir)
+    adapt_vintf(work_dir, m51_sys_dir)
+    adapt_selinux(work_dir, layout["m51"])
+    apply_dfe_erofs_fstab_and_init(work_dir, m51_sys_dir)
+    apply_props_and_floating_features(work_dir)
+    adapt_camera_audio_codecs_perf_and_perms(work_dir, m51_sys_dir)
+    adapt_product_rro(work_dir, tmp_dir, tools_dir)
+    print("Vendor/VINTF/SELinux/DFE/HW adaptation complete.")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Adapt S26U+M51 work_dir for SM-M515F")
+    ap.add_argument("--layout", type=Path, required=True, help="extracted_layout.json from extract_firmwares.py")
+    ap.add_argument("--work-dir", type=Path, required=True, help="Output staged work_dir/")
+    ap.add_argument("--tmp-dir", type=Path, required=True, help="Scratch temp dir")
+    ap.add_argument("--tools-dir", type=Path, default=None, help="Optional tools dir containing apktool.jar")
+    ap.add_argument("--move", action="store_true", help="Move extracted dirs instead of copying (saves CI disk)")
+    args = ap.parse_args()
+    adapt_all(args.layout, args.work_dir, args.tmp_dir, args.tools_dir, move_stage=args.move)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

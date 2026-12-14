@@ -1,0 +1,219 @@
+name: Build Project-Leviathan (One UI 9.5 - Galaxy M51)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_name:
+        description: "Optional custom output ZIP filename (leave empty for default)"
+        required: false
+        default: ""
+      skip_upload:
+        description: "Skip GoFile upload"
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  build:
+    name: Build One UI 9.5 Raw Port (SM-M515F)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout Project-Leviathan
+        uses: actions/checkout@v4
+
+      - name: Free Runner Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af || true
+          df -h
+
+      - name: Install System Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld binutils-aarch64-linux-gnu \
+            android-sdk-libsparse-utils mkbootimg zipalign apksigner secilc \
+            ffmpeg webp lz4 cpio e2fsprogs openjdk-21-jre-headless \
+            7zip xz-utils unzip curl git python3-venv python3-pip \
+            cmake ninja-build build-essential autoconf automake libtool pkg-config \
+            uuid-dev liblz4-dev libselinux1-dev zlib1g-dev libzstd-dev \
+            libbrotli-dev libpcre2-dev libprotobuf-dev protobuf-compiler \
+            libfmt-dev libgtest-dev libusb-1.0-0-dev
+          if ! command -v 7z >/dev/null 2>&1 && command -v 7zz >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v 7zz)" /usr/local/bin/7z
+          fi
+
+      - name: Cache Build Tools
+        id: cache-tools
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/leviathan-tools
+          key: leviathan-tools-v1-ubuntu2404
+
+      - name: Build & Install Toolchain (erofs-utils 1.9, lpmake/lpunpack 37.0.1, apktool 3.0.3, samloader)
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          TOOLS="/home/runner/leviathan-tools"
+          mkdir -p "$TOOLS/bin" /tmp/toolsrc
+
+          # 1. erofs-utils 1.9 (for fsck.erofs --extract + mkfs.erofs -zlz4hc,level=9)
+          curl -fsSL -o /tmp/toolsrc/erofs-utils-1.9.tar.gz \
+            https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.9.tar.gz
+          tar -xf /tmp/toolsrc/erofs-utils-1.9.tar.gz -C /tmp/toolsrc
+          pushd /tmp/toolsrc/erofs-utils-1.9
+          ./autogen.sh
+          ./configure --prefix="$TOOLS" --enable-lz4 --with-selinux --with-zlib --with-libzstd
+          make -j"$(nproc)"
+          make install
+          popd
+
+          # 2. lpmake & lpunpack (android-tools 37.0.1)
+          curl -fsSL -o /tmp/toolsrc/android-tools.tar.xz \
+            https://github.com/nmeum/android-tools/releases/download/37.0.1/android-tools-37.0.1-vendor.tar.xz
+          tar -xf /tmp/toolsrc/android-tools.tar.xz -C /tmp/toolsrc
+          AT_DIR="$(find /tmp/toolsrc -maxdepth 1 -type d -name 'android-tools*' | head -n1)"
+          cmake -S "$AT_DIR" -B /tmp/toolsrc/at-build -G Ninja -DBUILD_SHARED_LIBS=OFF
+          cmake --build /tmp/toolsrc/at-build -j"$(nproc)" --target lpmake lpunpack
+          find /tmp/toolsrc/at-build -type f -executable \( -name lpmake -o -name lpunpack \) \
+            -exec install -m 0755 {} "$TOOLS/bin/" \;
+
+          # 3. Apktool 3.0.3
+          curl -fsSL -o "$TOOLS/apktool.jar" \
+            https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar
+
+          # 4. Samloader in dedicated venv
+          python3 -m venv "$TOOLS/venv"
+          "$TOOLS/venv/bin/pip" install --upgrade pip
+          "$TOOLS/venv/bin/pip" install "git+https://github.com/ananjaser1211/samloader.git"
+
+          rm -rf /tmp/toolsrc
+
+      - name: Configure Environment & Verify Tools
+        run: |
+          TOOLS="/home/runner/leviathan-tools"
+          BUILD_ROOT="/home/runner/work_leviathan"
+          mkdir -p "$BUILD_ROOT"/{dl,ext,work,tmp,out}
+          {
+            echo "PATH=$TOOLS/bin:$TOOLS/venv/bin:$PATH"
+            echo "APKTOOL_JAR=$TOOLS/apktool.jar"
+            echo "SAMLOADER_BIN=$TOOLS/venv/bin/samloader"
+            echo "TOOLS_DIR=$TOOLS"
+            echo "BUILD_ROOT=$BUILD_ROOT"
+          } >> "$GITHUB_ENV"
+
+          export PATH="$TOOLS/bin:$TOOLS/venv/bin:$PATH"
+          for bin in lpmake lpunpack mkfs.erofs fsck.erofs simg2img img2simg mkbootimg unpack_bootimg secilc zipalign apksigner clang ffmpeg cwebp 7z samloader; do
+            echo "Verified $bin -> $(command -v "$bin")"
+          done
+          mkfs.erofs -V
+          java -jar "$TOOLS/apktool.jar" --version
+
+      - name: Download Firmwares & LostPrime Kernel
+        run: |
+          python3 scripts/download_firmwares.py \
+            --config config/m51.json \
+            --out-dir "$BUILD_ROOT/dl"
+          ls -lh "$BUILD_ROOT/dl"
+          df -h
+
+      - name: Extract S26U + M51 Stock + Kernel
+        run: |
+          python3 scripts/extract_firmwares.py \
+            --sources "$BUILD_ROOT/dl/sources.json" \
+            --out-dir "$BUILD_ROOT/ext"
+          rm -rf "$BUILD_ROOT/dl"
+          df -h
+
+      - name: Adapt Vendor, VINTF, SELinux, DFE & Hardware
+        run: |
+          python3 scripts/adapt_vendor_vintf_selinux.py \
+            --layout "$BUILD_ROOT/ext/extracted_layout.json" \
+            --work-dir "$BUILD_ROOT/work" \
+            --tmp-dir "$BUILD_ROOT/tmp/adapt" \
+            --tools-dir "$TOOLS_DIR" \
+            --move
+          rm -rf "$BUILD_ROOT/tmp/adapt"
+          df -h
+
+      - name: Patch Framework JARs
+        run: |
+          python3 scripts/patch_framework.py \
+            --work-dir "$BUILD_ROOT/work" \
+            --tmp-dir "$BUILD_ROOT/tmp/fw" \
+            --tools-dir "$TOOLS_DIR"
+          rm -rf "$BUILD_ROOT/tmp/fw"
+          df -h
+
+      - name: Patch System & Product APKs
+        run: |
+          python3 scripts/patch_apps.py \
+            --work-dir "$BUILD_ROOT/work" \
+            --stock-dir "$BUILD_ROOT/ext/m51_stock" \
+            --tmp-dir "$BUILD_ROOT/tmp/apps" \
+            --tools-dir "$TOOLS_DIR"
+          rm -rf "$BUILD_ROOT/tmp/apps" \
+            "$BUILD_ROOT/ext/m51_stock/system" \
+            "$BUILD_ROOT/ext/m51_stock/product" \
+            "$BUILD_ROOT/ext/m51_stock/vendor" \
+            "$BUILD_ROOT/ext/m51_stock/odm" \
+            "$BUILD_ROOT/ext/s26u"
+          df -h
+
+      - name: Patch Native ELF Binaries
+        run: |
+          python3 scripts/patch_native.py --work-dir "$BUILD_ROOT/work"
+          df -h
+
+      - name: Validate & Pack TWRP Flashable ZIP
+        run: |
+          ARGS=(
+            --layout "$BUILD_ROOT/ext/extracted_layout.json"
+            --work-dir "$BUILD_ROOT/work"
+            --out-dir "$BUILD_ROOT/out"
+            --tmp-dir "$BUILD_ROOT/tmp/pack"
+          )
+          if [ -n "${{ inputs.zip_name }}" ]; then
+            ARGS+=(--zip-name "${{ inputs.zip_name }}")
+          fi
+          python3 scripts/pack_and_validate.py "${ARGS[@]}"
+          ROM_ZIP="$(find "$BUILD_ROOT/out" -maxdepth 1 -type f -name '*.zip' | head -n1)"
+          if [ -z "$ROM_ZIP" ]; then
+            echo "ERROR: No output ZIP produced in $BUILD_ROOT/out" >&2
+            exit 1
+          fi
+          echo "ROM_ZIP=$ROM_ZIP" >> "$GITHUB_ENV"
+          ls -lh "$ROM_ZIP"
+          rm -rf "$BUILD_ROOT/work" "$BUILD_ROOT/tmp/pack"
+          df -h
+
+      - name: Upload Flashable ZIP to GoFile
+        id: upload
+        if: inputs.skip_upload != true
+        env:
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
+        run: |
+          ARGS=("$ROM_ZIP")
+          if [ -n "$GOFILE_TOKEN" ]; then
+            ARGS+=(--token "$GOFILE_TOKEN")
+          fi
+          if [ -n "$GOFILE_FOLDER_ID" ]; then
+            ARGS+=(--folder-id "$GOFILE_FOLDER_ID")
+          fi
+          python3 scripts/gofile.py upload "${ARGS[@]}"
+
+      - name: Write Build Summary
+        run: |
+          {
+            echo "## Project-Leviathan Build Complete"
+            echo "- **Device:** Galaxy M51 (\`SM-M515F\`)"
+            echo "- **Base:** Galaxy S26 Ultra One UI 9.5 Beta 2 EUX (\`SM-S948B\`)"
+            echo "- **Encryption:** Decrypted (DFE enforced)"
+            echo "- **ZIP:** \`$(basename "$ROM_ZIP")\` ($(du -h "$ROM_ZIP" | cut -f1))"
+            if [ -n "${{ steps.upload.outputs.gofile_url }}" ]; then
+              echo "- **GoFile Link:** ${{ steps.upload.outputs.gofile_url }}"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
