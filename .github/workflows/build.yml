@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/runner/leviathan-tools
-          key: leviathan-tools-v1-ubuntu2404
+          key: leviathan-tools-v2-ubuntu2404
 
       - name: Build & Install Toolchain (erofs-utils 1.9, lpmake/lpunpack 37.0.1, apktool 3.0.3, samloader)
         if: steps.cache-tools.outputs.cache-hit != 'true'
@@ -83,7 +83,19 @@ jobs:
           find /tmp/toolsrc/at-build -type f -executable \( -name lpmake -o -name lpunpack \) \
             -exec install -m 0755 {} "$TOOLS/bin/" \;
 
-          # 3. Apktool 3.0.3
+          # 3. libsepol 3.9 + secilc 3.9 (needed for Android 17 nlmsg xperm CIL rules)
+          curl -fsSL -o /tmp/toolsrc/libsepol-3.9.tar.gz \
+            https://github.com/SELinuxProject/selinux/releases/download/3.9/libsepol-3.9.tar.gz
+          curl -fsSL -o /tmp/toolsrc/secilc-3.9.tar.gz \
+            https://github.com/SELinuxProject/selinux/releases/download/3.9/secilc-3.9.tar.gz
+          tar -xf /tmp/toolsrc/libsepol-3.9.tar.gz -C /tmp/toolsrc
+          tar -xf /tmp/toolsrc/secilc-3.9.tar.gz -C /tmp/toolsrc
+          make -C /tmp/toolsrc/libsepol-3.9 -j"$(nproc)" \
+            PREFIX="$TOOLS" DESTDIR="" LIBDIR="$TOOLS/lib" SHLIBDIR="$TOOLS/lib" install
+          gcc -O2 -I"$TOOLS/include" /tmp/toolsrc/secilc-3.9/secilc.c \
+            -L"$TOOLS/lib" -Wl,-rpath,"$TOOLS/lib" -lsepol -o "$TOOLS/bin/secilc"
+
+          # 4. Apktool 3.0.3
           curl -fsSL -o "$TOOLS/apktool.jar" \
             https://github.com/iBotPeaches/Apktool/releases/download/v3.0.3/apktool_3.0.3.jar
 
