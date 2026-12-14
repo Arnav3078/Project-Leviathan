@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/runner/leviathan-tools
-          key: leviathan-tools-v2-ubuntu2404
+          key: leviathan-tools-v3-ubuntu2404
 
       - name: Build & Install Toolchain (erofs-utils 1.9, lpmake/lpunpack 37.0.1, apktool 3.0.3, samloader)
         if: steps.cache-tools.outputs.cache-hit != 'true'
@@ -82,6 +82,9 @@ jobs:
           cmake --build /tmp/toolsrc/at-build -j"$(nproc)" --target lpmake lpunpack
           find /tmp/toolsrc/at-build -type f -executable \( -name lpmake -o -name lpunpack \) \
             -exec install -m 0755 {} "$TOOLS/bin/" \;
+          cp -r "$AT_DIR/vendor/mkbootimg/gki" "$TOOLS/bin/gki"
+          install -m 0755 "$AT_DIR/vendor/mkbootimg/mkbootimg.py" "$TOOLS/bin/mkbootimg"
+          install -m 0755 "$AT_DIR/vendor/mkbootimg/unpack_bootimg.py" "$TOOLS/bin/unpack_bootimg"
 
           # 3. libsepol 3.9 + secilc 3.9 (needed for Android 17 nlmsg xperm CIL rules)
           curl -fsSL -o /tmp/toolsrc/libsepol-3.9.tar.gz \
