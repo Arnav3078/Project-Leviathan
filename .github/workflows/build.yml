@@ -114,6 +114,11 @@ jobs:
           TOOLS="/home/runner/leviathan-tools"
           BUILD_ROOT="/home/runner/work_leviathan"
           mkdir -p "$BUILD_ROOT"/{dl,ext,work,tmp,out}
+          for b in "$TOOLS/bin"/*; do
+            if [ -f "$b" ] && [ -x "$b" ]; then
+              sudo ln -sf "$b" "/usr/local/bin/$(basename "$b")"
+            fi
+          done
           {
             echo "PATH=$TOOLS/bin:$TOOLS/venv/bin:$PATH"
             echo "APKTOOL_JAR=$TOOLS/apktool.jar"
