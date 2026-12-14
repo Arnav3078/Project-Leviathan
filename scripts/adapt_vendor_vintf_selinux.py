@@ -943,11 +943,42 @@ def trim_dexpreopt_and_nonfeature_bloat(work_dir: Path) -> None:
         "system/system/app/WlanTest",
         "system/system/priv-app/FacAtFunction",
         "system/system/priv-app/FactoryTestProvider",
+        "system/system/app/DsmsAPK",
+        "system/system/priv-app/DeviceQualityAgent36",
+        "system/system/priv-app/DiagMonAgent95",
+        "system/system/priv-app/SOAgent76",
+        "system/system/etc/permissions/privapp-permissions-com.samsung.android.dqagent.xml",
+        "system/system/etc/permissions/privapp-permissions-com.sec.android.diagmonagent.xml",
+        "system/system/etc/permissions/privapp-permissions-com.sec.android.soagent.xml",
+        "system/system/bin/ssud",
+        "system/system/etc/init/ssu.rc",
+        "system/system/lib64/libssu_keystore2.so",
+        "system/system/lib64/android.security.securekeygeneration-ndk.so",
+        "system/system/priv-app/SsuService",
+        "system/system/priv-app/IntelligentDynamicFpsService",
+        "system/system/priv-app/EsimKeyString",
+        "system/system/priv-app/EuiccService",
+        "system/system/etc/permissions/privapp-permissions-com.samsung.android.app.esimkeystring.xml",
+        "system/system/etc/permissions/privapp-permissions-com.samsung.euicc.xml",
+        "system/system/etc/sysconfig/preinstalled-packages-com.samsung.android.app.esimkeystring.xml",
+        "system/system/etc/sysconfig/preinstalled-packages-com.samsung.euicc.xml",
+        "system/system/app/LiveTranscribe",
+        "system/system/etc/sysconfig/feature-a11y-preload.xml",
+        "system/system/app/VoiceAccess",
+        "system/system/etc/sysconfig/feature-a11y-preload-voacc.xml",
         "product/app/Chrome",
         "product/app/YouTube",
         "product/app/Maps",
         "product/app/Gmail2",
         "product/app/Duo",
+        "product/app/DuoStub",
+        "product/app/BardShell",
+        "product/app/AssistantShell",
+        "product/app/SpeechRecognitionAndSynthesisFromGoogle",
+        "product/priv-app/SearchSelector",
+        "product/overlay/GmsConfigOverlaySearchSelector.apk",
+        "product/priv-app/FamilyLinkParentalControls",
+        "product/priv-app/AndroidAutoStub",
         "product/priv-app/HotwordEnrollmentOKGoogleEx4HEXAGON",
         "product/priv-app/HotwordEnrollmentXGoogleEx4HEXAGON",
         "vendor/etc/dpolicy",
@@ -960,6 +991,11 @@ def trim_dexpreopt_and_nonfeature_bloat(work_dir: Path) -> None:
             shutil.rmtree(p, ignore_errors=True)
         elif p.exists() or p.is_symlink():
             p.unlink(missing_ok=True)
+
+    # Trim non-English Samsung TTS voice packs (keep en_US/en_GB; extra languages downloadable in Galaxy Store)
+    for tts in (work_dir / "system").rglob("*TTSVoice*"):
+        if tts.is_dir() and "en_US" not in tts.name and "en_GB" not in tts.name:
+            shutil.rmtree(tts, ignore_errors=True)
 
     vpl = work_dir / "system/system/etc/vpl_apks_count_list.txt"
     if vpl.exists():
