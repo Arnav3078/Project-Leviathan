@@ -108,15 +108,7 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
     else:
         (work_dir / "odm").mkdir(parents=True, exist_ok=True)
 
-    # Copy non-conflicting S26U AI/Camera vendor data (midas, singletake, saiv) from our S26U firmware
-    v_blobs = Path(s26.get("vendor_blobs", ""))
-    if v_blobs.exists():
-        for rel in ("etc/midas", "etc/singletake", "saiv"):
-            sp = v_blobs / rel
-            dp = work_dir / "vendor" / rel
-            if sp.exists() and not dp.exists():
-                dp.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copytree(sp, dp, symlinks=True, dirs_exist_ok=True)
+    # Keep M51 stock vendor/saiv & singletake (avoid copying S26U's 1.5GB SM8850 NPU blobs into M51 vendor)
 
 
 def install_vndk_v30(work_dir: Path, m51_sys_dir: Path) -> None:
@@ -897,6 +889,83 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
             p.unlink()
 
 
+def trim_dexpreopt_and_nonfeature_bloat(work_dir: Path) -> None:
+    """Remove prebuilt dexpreopt caches and non-feature third-party/dead-HW preloads to fit 7.5GiB super."""
+    print("Trimming dexpreopt caches and non-feature preloads (preserving all S26U features)...")
+    for part in ("system", "product"):
+        pdir = work_dir / part
+        if pdir.is_dir():
+            for oat in list(pdir.rglob("oat")):
+                if oat.is_dir():
+                    shutil.rmtree(oat, ignore_errors=True)
+
+    fw_dir = work_dir / "system/system/framework"
+    for arm_dir in (fw_dir / "arm", fw_dir / "arm64"):
+        if arm_dir.is_dir():
+            shutil.rmtree(arm_dir, ignore_errors=True)
+    if fw_dir.is_dir():
+        for vdex in fw_dir.glob("*.vdex"):
+            vdex.unlink(missing_ok=True)
+
+    for rel in (
+        "system/system/etc/boot-image.prof",
+        "system/system/etc/boot-image.bprof",
+        "system/dpolicy_system",
+        "system/system/etc/proca.db",
+        "system/system/preload",
+        "system/system/hidden/SmartTutor",
+        "system/system/app/PlayAutoInstallConfig",
+        "system/system/app/MAPSAgent",
+        "system/system/app/FBAppManager_NS",
+        "system/system/priv-app/FBInstaller_NS",
+        "system/system/priv-app/FBServices",
+        "system/system/etc/default-permissions/default-permissions-meta.xml",
+        "system/system/etc/permissions/privapp-permissions-meta.xml",
+        "system/system/etc/sysconfig/meta-hiddenapi-package-allowlist.xml",
+        "system/system/priv-app/OneDrive_Samsung_v3",
+        "system/system/etc/permissions/privapp-permissions-com.microsoft.skydrive.xml",
+        "system/system/priv-app/GameDriver-SM8450",
+        "system/system/priv-app/EarphoneTypeC",
+        "system/system/etc/permissions/privapp-permissions-com.samsung.android.app.earphonetypec.xml",
+        "system/system/priv-app/LedCoverService",
+        "system/system/etc/permissions/privapp-permissions-com.sec.android.cover.ledcover.xml",
+        "system/system/app/WifiRROverlayAppH2E",
+        "system/system/app/WifiRROverlayAppLls",
+        "system/system/bin/mafpc_write",
+        "system/system/bin/dhkprov",
+        "system/system/bin/qchdcpkprov",
+        "system/system/etc/init/dhkprov.rc",
+        "system/system/lib64/vendor.samsung.hardware.security.hdcp.keyprovisioning@1.0.so",
+        "system/system/app/Cameralyzer",
+        "system/system/app/FactoryAirCommandManager",
+        "system/system/app/FactoryCameraFB",
+        "system/system/app/HMT",
+        "system/system/app/WlanTest",
+        "system/system/priv-app/FacAtFunction",
+        "system/system/priv-app/FactoryTestProvider",
+        "product/app/Chrome",
+        "product/app/YouTube",
+        "product/app/Maps",
+        "product/app/Gmail2",
+        "product/app/Duo",
+        "product/priv-app/HotwordEnrollmentOKGoogleEx4HEXAGON",
+        "product/priv-app/HotwordEnrollmentXGoogleEx4HEXAGON",
+        "vendor/etc/dpolicy",
+        "vendor/recovery-from-boot.p",
+        "vendor/bin/install-recovery.sh",
+        "vendor/etc/init/vendor_flash_recovery.rc",
+    ):
+        p = work_dir / rel
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        elif p.exists() or p.is_symlink():
+            p.unlink(missing_ok=True)
+
+    vpl = work_dir / "system/system/etc/vpl_apks_count_list.txt"
+    if vpl.exists():
+        vpl.write_text("", encoding="utf-8")
+
+
 def adapt_product_rro(work_dir: Path, tmp_dir: Path, tools_dir: Path | None) -> None:
     print("Adapting product RRO overlays for SM-M515F display/cutout/power...")
     cert, pk8, _ = ensure_platform_keys(tmp_dir / "keys")
@@ -954,6 +1023,7 @@ def adapt_all(
     apply_dfe_erofs_fstab_and_init(work_dir, m51_sys_dir)
     apply_props_and_floating_features(work_dir)
     adapt_camera_audio_codecs_perf_and_perms(work_dir, m51_sys_dir)
+    trim_dexpreopt_and_nonfeature_bloat(work_dir)
     adapt_product_rro(work_dir, tmp_dir, tools_dir)
     print("Vendor/VINTF/SELinux/DFE/HW adaptation complete.")
 
