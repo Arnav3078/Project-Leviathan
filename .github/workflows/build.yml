@@ -72,10 +72,13 @@ jobs:
 
           # 2. lpmake & lpunpack (android-tools 37.0.1)
           curl -fsSL -o /tmp/toolsrc/android-tools.tar.xz \
-            https://github.com/nmeum/android-tools/releases/download/37.0.1/android-tools-37.0.1-vendor.tar.xz
+            https://github.com/nmeum/android-tools/releases/download/37.0.1/android-tools-37.0.1.tar.xz
           tar -xf /tmp/toolsrc/android-tools.tar.xz -C /tmp/toolsrc
-          AT_DIR="$(find /tmp/toolsrc -maxdepth 1 -type d -name 'android-tools*' | head -n1)"
-          cmake -S "$AT_DIR" -B /tmp/toolsrc/at-build -G Ninja -DBUILD_SHARED_LIBS=OFF
+          AT_DIR="/tmp/toolsrc/android-tools-37.0.1"
+          cmake -S "$AT_DIR" -B /tmp/toolsrc/at-build -G Ninja \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DANDROID_TOOLS_PATCH_VENDOR=OFF \
+            -DANDROID_TOOLS_USE_BUNDLED_FMT=ON
           cmake --build /tmp/toolsrc/at-build -j"$(nproc)" --target lpmake lpunpack
           find /tmp/toolsrc/at-build -type f -executable \( -name lpmake -o -name lpunpack \) \
             -exec install -m 0755 {} "$TOOLS/bin/" \;
