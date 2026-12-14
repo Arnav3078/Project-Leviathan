@@ -121,6 +121,30 @@ def patch_iccc(vendor_dir: Path) -> None:
         raise RuntimeError("No TZ_ICCC symbols found in vendor iccc libraries")
 
 
+def _find_plt_vaddr(path: Path, sym_name: str) -> int | None:
+    relocs = subprocess.check_output(["readelf", "-rW", str(path)], text=True).splitlines()
+    got_vaddr: int | None = None
+    for rl in relocs:
+        if f" {sym_name} " in rl or rl.rstrip().endswith(f" {sym_name}"):
+            m = re.match(r"^\s*([0-9a-fA-F]+)\s+", rl)
+            if m:
+                got_vaddr = int(m.group(1), 16)
+                break
+    if got_vaddr is None:
+        return None
+    page = got_vaddr & ~0xFFF
+    off = got_vaddr & 0xFFF
+    plt_lines = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", "-j", ".plt", str(path)], text=True).splitlines()
+    for idx, pl in enumerate(plt_lines):
+        if "adrp\tx16," in pl and f"{page:x}" in pl and idx + 1 < len(plt_lines):
+            nxt = plt_lines[idx + 1]
+            if f"[x16, #{off}]" in nxt or f"#0x{off:x}" in nxt:
+                m_addr = re.match(r"^\s*([0-9a-fA-F]+):", pl)
+                if m_addr:
+                    return int(m_addr.group(1), 16)
+    return None
+
+
 def patch_sem_daemon(system_dir: Path) -> None:
     target = system_dir / "system/bin/sem_daemon"
     if not target.exists():
@@ -128,10 +152,13 @@ def patch_sem_daemon(system_dir: Path) -> None:
     data = bytearray(target.read_bytes())
     _, to_off = _elf_vaddr_map(data)
     lines = _objdump_lines(target)
+    plt_vaddr = _find_plt_vaddr(target, "setCosNameProp")
+    bl_pat = re.compile(rf"\tbl\s+{plt_vaddr:x}\b") if plt_vaddr is not None else None
 
     hits: list[int] = []
     for i, line in enumerate(lines):
-        if "setCosNameProp@plt" in line and "\tbl\t" in line:
+        is_hit = ("setCosNameProp@plt" in line and "\tbl\t" in line) or (bl_pat is not None and bl_pat.search(line))
+        if is_hit:
             if i == 0:
                 continue
             m = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+", lines[i - 1])
