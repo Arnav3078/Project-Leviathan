@@ -425,6 +425,7 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
         cmd = sudo_p + [
             "mkfs.erofs",
             "-zlz4hc,9",
+            "-Enoinline_data",
             "-b", "4096",
             "-T", "1640995200",
             "--all-time",
@@ -435,7 +436,10 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
         ]
         res = subprocess.run(cmd, text=True)
         if res.returncode != 0:
+            # Older/newer syntax compatibility fallback
+            cmd = [a for a in cmd]
             cmd[len(sudo_p) + 1] = "-zlz4hc,level=9"
+            cmd[len(sudo_p) + 2] = "-E^inline_data"
             _run(cmd)
         if use_sudo:
             user = os.environ.get("USER", "runner")

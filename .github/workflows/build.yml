@@ -50,7 +50,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/runner/leviathan-tools
-          key: leviathan-tools-v4-ubuntu2404
+          key: leviathan-tools-v5-ubuntu2404
 
       - name: Build & Install Toolchain (erofs-utils 1.8.4, lpmake/lpunpack 37.0.1, apktool 3.0.3, samloader)
         if: steps.cache-tools.outputs.cache-hit != 'true'
@@ -59,10 +59,24 @@ jobs:
           TOOLS="/home/runner/leviathan-tools"
           mkdir -p "$TOOLS/bin" /tmp/toolsrc
 
-          # 1. erofs-utils 1.8.4 (compatible with Linux 4.14 kernel EROFS driver; 1.9 allows cross-block inline symlinks)
+          # 1. erofs-utils 1.8.4 (compatible with Linux 4.14 kernel EROFS driver, plus cache.c inline block-boundary guard)
           curl -fsSL -o /tmp/toolsrc/erofs-utils-1.8.4.tar.gz \
             https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.8.4.tar.gz
           tar -xf /tmp/toolsrc/erofs-utils-1.8.4.tar.gz -C /tmp/toolsrc
+          python3 - << 'PY'
+          from pathlib import Path
+          p = Path("/tmp/toolsrc/erofs-utils-1.8.4/lib/cache.c")
+          txt = p.read_text()
+          old_u0 = "\tused0 = ((size + required_ext) & (blksiz - 1)) + inline_ext;\n\t/* inline data should be in the same fs block */\n\tif (used0 > blksiz)"
+          new_u0 = "\tused0 = ((size + required_ext) & (blksiz - 1)) + inline_ext;\n\t/* inline data should be in the same fs block */\n\tif ((inline_ext && size + required_ext + inline_ext > blksiz) || used0 > blksiz)"
+          assert old_u0 in txt, "erofs cache.c used0 pattern missing"
+          txt = txt.replace(old_u0, new_u0, 1)
+          old_loop = "\t\tret = __erofs_battach(cur, NULL, size, alignsize,\n\t\t\t\t      required_ext + inline_ext, true);"
+          new_loop = "\t\tif (inline_ext && roundup(used_before, alignsize) + size + required_ext + inline_ext > blksiz)\n\t\t\tcontinue;\n\n\t\tret = __erofs_battach(cur, NULL, size, alignsize,\n\t\t\t\t      required_ext + inline_ext, true);"
+          assert old_loop in txt, "erofs cache.c loop pattern missing"
+          txt = txt.replace(old_loop, new_loop, 1)
+          p.write_text(txt)
+          PY
           pushd /tmp/toolsrc/erofs-utils-1.8.4
           ./autogen.sh
           ./configure --prefix="$TOOLS" --enable-lz4 --with-selinux --with-zlib --with-libzstd
