@@ -35,7 +35,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld binutils-aarch64-linux-gnu \
             android-sdk-libsparse-utils mkbootimg zipalign apksigner secilc \
-            ffmpeg webp lz4 cpio e2fsprogs openjdk-21-jre-headless \
+            ffmpeg webp lz4 cpio e2fsprogs attr libcap2-bin openjdk-21-jre-headless \
             7zip xz-utils unzip curl git python3-venv python3-pip \
             cmake ninja-build build-essential autoconf automake libtool pkg-config \
             uuid-dev liblz4-dev libselinux1-dev zlib1g-dev libzstd-dev \
@@ -211,7 +211,8 @@ jobs:
           fi
           echo "ROM_ZIP=$ROM_ZIP" >> "$GITHUB_ENV"
           ls -lh "$ROM_ZIP"
-          rm -rf "$BUILD_ROOT/work" "$BUILD_ROOT/tmp/pack"
+          rm -rf "$BUILD_ROOT/tmp/pack"
+          sudo rm -rf "$BUILD_ROOT/work"
           df -h
 
       - name: Upload Flashable ZIP to GoFile

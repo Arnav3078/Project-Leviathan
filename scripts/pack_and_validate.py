@@ -47,17 +47,16 @@ def _strip_fde_and_add_erofs_fstab(fstab_text: str) -> str:
     lines = txt.splitlines()
     out_lines: list[str] = []
     added_erofs = False
-    logical_mounts = ("system", "product", "vendor", "odm")
+    logical_mounts = ("system", "product", "vendor", "odm", "system_ext")
     for ln in lines:
         stripped = ln.strip()
         first_col = stripped.split()[0] if stripped and not stripped.startswith("#") else ""
         if first_col in logical_mounts:
             if not added_erofs:
-                for part in logical_mounts:
+                for part in ("system", "product", "vendor", "odm"):
                     out_lines.append(f"{part}\t/{part}\terofs\tro\twait,logical,first_stage_mount")
                 added_erofs = True
-            if "ext4" in stripped or "f2fs" in stripped:
-                out_lines.append(ln)
+            # Never emit duplicate ext4/f2fs logical lines (causes first_stage_init -EBUSY panic)
         else:
             out_lines.append(ln)
     return "\n".join(out_lines) + "\n"
@@ -126,7 +125,7 @@ def repack_boot_img(
 
     new_ramdisk = unpack_dir / "ramdisk.new"
     subprocess.run(
-        f"find . | sort | cpio -o -H newc --quiet | gzip -n -9 > '{new_ramdisk}'",
+        f"find . | sort | cpio -o -H newc -R 0:0 --quiet | gzip -n -9 > '{new_ramdisk}'",
         shell=True,
         cwd=ramdisk_ext,
         check=True,
@@ -224,36 +223,93 @@ def build_combined_file_contexts(work_dir: Path, out_fc: Path) -> Path:
     return out_fc
 
 
-def _normalize_permissions(part_dir: Path, part_name: str) -> None:
-    """Ensure Android permissions on newly created/patched files & executables."""
-    is_root = os.geteuid() == 0
-    for root, dirs, files in os.walk(part_dir, followlinks=False):
-        rpath = Path(root)
-        rel_dir = rpath.relative_to(part_dir).as_posix()
-        is_bin_dir = any(
-            seg in ("bin", "xbin") for seg in rel_dir.split("/")
-        )
-        for d in dirs:
-            dp = rpath / d
-            if dp.is_symlink():
-                continue
-            os.chmod(dp, 0o751 if d in ("bin", "hw") and is_bin_dir else 0o755)
-            if is_root and d in ("bin", "hw", "xbin"):
-                os.chown(dp, 0, 2000)
-        for fn in files:
-            fp = rpath / fn
-            if fp.is_symlink():
-                continue
-            if fn in ("init", "init.container.rc") and part_name == "system" and rel_dir == ".":
-                os.chmod(fp, 0o750 if fn == "init" else 0o755)
-            elif is_bin_dir:
-                os.chmod(fp, 0o755)
-                if is_root:
-                    os.chown(fp, 0, 2000)
-            else:
-                mode = os.stat(fp).st_mode & 0o777
-                if mode == 0 or (mode & 0o444) == 0:
-                    os.chmod(fp, 0o644)
+def _apply_android_ownership_and_caps(
+    part_dir: Path,
+    part_name: str,
+    meta_tsv: Path | None,
+    use_sudo: bool,
+) -> None:
+    """Restore real Android UID/GID/mode/capabilities and default new files to root/shell (never host UID 1001)."""
+    py_script = (
+        "import os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "part_dir = Path(sys.argv[1])\n"
+        "part_name = sys.argv[2]\n"
+        "meta_path = Path(sys.argv[3]) if sys.argv[3] else None\n"
+        "meta = {}\n"
+        "if meta_path and meta_path.exists():\n"
+        "    for ln in meta_path.read_text(encoding='utf-8').splitlines():\n"
+        "        if not ln.strip(): continue\n"
+        "        rel, uid, gid, mode, cap = ln.split('\\t')\n"
+        "        meta[rel] = (int(uid), int(gid), int(mode, 8), cap)\n"
+        "# 1. Reset everything to 0:0 first so zero host UIDs (e.g. 1001 runner) leak\n"
+        "os.lchown(part_dir, 0, 0)\n"
+        "for cur, dirs, files in os.walk(part_dir, followlinks=False):\n"
+        "    cp = Path(cur)\n"
+        "    for name in dirs + files:\n"
+        "        fp = cp / name\n"
+        "        os.lchown(fp, 0, 0)\n"
+        "# 2. Restore original Android UID/GID/mode/caps from extracted firmware manifest\n"
+        "restored = 0\n"
+        "caps_set = 0\n"
+        "for rel, (uid, gid, mode, cap) in meta.items():\n"
+        "    fp = part_dir if rel == '.' else part_dir / rel\n"
+        "    if not (fp.exists() or fp.is_symlink()):\n"
+        "        continue\n"
+        "    os.lchown(fp, uid, gid)\n"
+        "    if not fp.is_symlink():\n"
+        "        os.chmod(fp, mode)\n"
+        "        if cap:\n"
+        "            os.setxattr(fp, b'security.capability', bytes.fromhex(cap), follow_symlinks=False)\n"
+        "            caps_set += 1\n"
+        "    restored += 1\n"
+        "# 3. Apply clean Android defaults for newly created/modified paths not in meta\n"
+        "for cur, dirs, files in os.walk(part_dir, followlinks=False):\n"
+        "    cp = Path(cur)\n"
+        "    rel_dir = cp.relative_to(part_dir).as_posix()\n"
+        "    is_bin_dir = any(seg in ('bin', 'xbin') for seg in rel_dir.split('/'))\n"
+        "    for d in dirs:\n"
+        "        dp = cp / d\n"
+        "        rel = dp.relative_to(part_dir).as_posix()\n"
+        "        if dp.is_symlink() or rel in meta:\n"
+        "            continue\n"
+        "        if d in ('bin', 'hw', 'xbin') and (is_bin_dir or d in ('bin', 'xbin')):\n"
+        "            os.lchown(dp, 0, 2000)\n"
+        "            os.chmod(dp, 0o751)\n"
+        "        else:\n"
+        "            os.lchown(dp, 0, 0)\n"
+        "            os.chmod(dp, 0o755)\n"
+        "    for fn in files:\n"
+        "        fp = cp / fn\n"
+        "        rel = fp.relative_to(part_dir).as_posix()\n"
+        "        if fp.is_symlink():\n"
+        "            continue\n"
+        "        if fn == 'android.hardware.vibrator-service.m51' or (rel not in meta and is_bin_dir):\n"
+        "            os.lchown(fp, 0, 2000)\n"
+        "            os.chmod(fp, 0o755)\n"
+        "        elif rel not in meta:\n"
+        "            os.lchown(fp, 0, 0)\n"
+        "            mode = os.lstat(fp).st_mode & 0o777\n"
+        "            if fn in ('init', 'init.environ.rc') and part_name == 'system' and rel_dir == '.':\n"
+        "                os.chmod(fp, 0o750)\n"
+        "            elif mode & 0o111:\n"
+        "                os.chmod(fp, 0o755)\n"
+        "            else:\n"
+        "                os.chmod(fp, 0o644)\n"
+        "# 4. Ensure run-as / simpleperf_app_runner have cap_setuid,cap_setgid (0xc0) if present\n"
+        "for bname in ('system/bin/run-as', 'system/bin/simpleperf_app_runner'):\n"
+        "    bp = part_dir / bname\n"
+        "    if bp.exists() and not bp.is_symlink():\n"
+        "        try:\n"
+        "            has_cap = bool(os.getxattr(bp, b'security.capability', follow_symlinks=False))\n"
+        "        except OSError:\n"
+        "            has_cap = False\n"
+        "        if not has_cap and shutil.which('setcap'):\n"
+        "            subprocess.run(['setcap', 'cap_setuid,cap_setgid+ep', str(bp)], check=True)\n"
+        "print(f'  [+] {part_name}: restored {restored} fs_meta entries ({caps_set} xattr caps), 0:0 default')\n"
+    )
+    sudo_p = ["sudo"] if use_sudo else []
+    _run(sudo_p + ["python3", "-c", py_script, str(part_dir), part_name, str(meta_tsv or "")])
 
 
 def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[dict[str, Path], Path]:
@@ -270,7 +326,8 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
     sizes: dict[str, int] = {}
     for pname in ("system", "product", "vendor", "odm"):
         src = work_dir / pname
-        _normalize_permissions(src, pname)
+        meta_tsv = work_dir / "fs_meta" / f"{pname}.tsv"
+        _apply_android_ownership_and_caps(src, pname, meta_tsv if meta_tsv.exists() else None, use_sudo=use_sudo)
         img = part_dir_out / f"{pname}.img"
         mount_pt = "/" if pname == "system" else f"/{pname}"
         cmd = sudo_p + [
@@ -361,16 +418,84 @@ def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:
     for p in ("system", "product", "vendor", "odm"):
         if f"{p}\t/{p}\terofs" not in fdef:
             raise RuntimeError(f"Missing EROFS fstab entry for /{p} in vendor/etc/fstab.default")
-    print("  [PASS] Always-Decrypted (DFE) + EROFS fstab verified")
+        cnt = sum(
+            1
+            for ln in fdef.splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and ln.strip().split()[0] == p
+        )
+        if cnt != 1:
+            raise RuntimeError(f"Expected 1 fstab.default entry for {p}, found {cnt} (duplicate mount_point causes -EBUSY)")
+    print("  [PASS] Always-Decrypted (DFE) + deduplicated EROFS fstab verified")
 
-    # 3. Vibrator shim binary present + boot.img header/trailer
+    # 2b. Verify no duplicate property/service/hwservice contexts across partitions
+    for ctx_group, paths in (
+        ("property_contexts", [
+            work_dir / "system/system/etc/selinux/plat_property_contexts",
+            work_dir / "system/system/system_ext/etc/selinux/system_ext_property_contexts",
+            work_dir / "product/etc/selinux/product_property_contexts",
+            work_dir / "vendor/etc/selinux/vendor_property_contexts",
+            work_dir / "odm/etc/selinux/odm_property_contexts",
+        ]),
+        ("service_contexts", [
+            work_dir / "system/system/etc/selinux/plat_service_contexts",
+            work_dir / "system/system/system_ext/etc/selinux/system_ext_service_contexts",
+            work_dir / "product/etc/selinux/product_service_contexts",
+            work_dir / "vendor/etc/selinux/vendor_service_contexts",
+            work_dir / "odm/etc/selinux/odm_service_contexts",
+        ]),
+        ("hwservice_contexts", [
+            work_dir / "system/system/etc/selinux/plat_hwservice_contexts",
+            work_dir / "system/system/system_ext/etc/selinux/system_ext_hwservice_contexts",
+            work_dir / "product/etc/selinux/product_hwservice_contexts",
+            work_dir / "vendor/etc/selinux/vendor_hwservice_contexts",
+            work_dir / "odm/etc/selinux/odm_hwservice_contexts",
+        ]),
+    ):
+        seen_ctx: set[tuple[str, bool]] = set()
+        for cp in paths:
+            if not cp.exists():
+                continue
+            for ln in cp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                st = ln.strip()
+                if not st or st.startswith("#"):
+                    continue
+                toks = st.split()
+                k = (toks[0], "exact" in toks) if ctx_group == "property_contexts" else (toks[0], False)
+                if k in seen_ctx:
+                    raise RuntimeError(f"Duplicate {ctx_group} key {toks[0]!r} in {cp}")
+                seen_ctx.add(k)
+    print("  [PASS] Zero duplicate property/service/hwservice contexts across partitions")
+
+    # 3. Vibrator shim binary present, root/shell owned + boot.img header/trailer/ramdisk
     vib_bin = work_dir / "vendor/bin/hw/android.hardware.vibrator-service.m51"
     if not vib_bin.exists():
         raise FileNotFoundError("M51 AIDL Vibrator shim missing")
+    init_bin = work_dir / "system/system/bin/init"
+    if init_bin.exists() and os.lstat(init_bin).st_uid != 0:
+        raise RuntimeError(f"Invalid init UID {os.lstat(init_bin).st_uid} (expected 0)")
+    if os.lstat(vib_bin).st_uid != 0:
+        raise RuntimeError(f"Invalid vibrator HAL UID {os.lstat(vib_bin).st_uid} (expected 0)")
     braw = boot_img.read_bytes()
     if not braw.startswith(b"ANDROID!") or not braw.endswith(b"SEANDROIDENFORCE"):
         raise RuntimeError("Invalid boot.img ANDROID! header or SEANDROIDENFORCE trailer")
-    print("  [PASS] boot.img & AIDL vibrator HAL verified")
+    with tempfile.TemporaryDirectory() as bt_tmp:
+        _run(["unpack_bootimg", "--boot_img", str(boot_img), "--out", bt_tmp])
+        rd = Path(bt_tmp) / "ramdisk"
+        rd_ext = Path(bt_tmp) / "rd"
+        rd_ext.mkdir()
+        cpio_list = subprocess.check_output(f"gzip -dc < '{rd}' | cpio -itvn", shell=True, text=True)
+        for line in cpio_list.splitlines():
+            cols = line.split()
+            if len(cols) >= 4 and (cols[2] != "0" or cols[3] != "0"):
+                raise RuntimeError(f"Non-root UID/GID leaked into boot ramdisk: {line}")
+        subprocess.run(f"gzip -dc < '{rd}' | cpio -idmu --quiet", shell=True, cwd=rd_ext, check=True)
+        for rf in rd_ext.glob("fstab*"):
+            rtxt = rf.read_text(encoding="utf-8")
+            for p in ("system", "product", "vendor", "odm"):
+                cnt = sum(1 for ln in rtxt.splitlines() if ln.strip() and not ln.strip().startswith("#") and ln.strip().split()[0] == p)
+                if cnt != 1:
+                    raise RuntimeError(f"Boot ramdisk {rf.name} has {cnt} entries for {p} (expected 1)")
+    print("  [PASS] boot.img ramdisk (0:0 UIDs + single EROFS fstab) & AIDL vibrator HAL verified")
 
     # 4. Super budget
     tot = sum(sizes.values())

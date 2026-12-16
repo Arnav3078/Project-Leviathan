@@ -110,6 +110,31 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
 
     # Keep M51 stock vendor/saiv & singletake (avoid copying S26U's 1.5GB SM8850 NPU blobs into M51 vendor)
 
+    # Stage original Android fs metadata (uid/gid/mode/capabilities) so pack_and_validate restores them
+    meta_out = work_dir / "fs_meta"
+    meta_out.mkdir(parents=True, exist_ok=True)
+    s26_meta = s26.get("meta", {})
+    m51_meta = m51.get("meta", {})
+
+    sys_meta_rows: list[str] = []
+    if s26_meta.get("system") and Path(s26_meta["system"]).exists():
+        sys_meta_rows.extend(Path(s26_meta["system"]).read_text(encoding="utf-8").splitlines())
+    if s26_meta.get("system_ext") and Path(s26_meta["system_ext"]).exists():
+        for ln in Path(s26_meta["system_ext"]).read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            rel, rest = ln.split("\t", 1)
+            if rel == ".":
+                sys_meta_rows.append(f"system/system/system_ext\t{rest}")
+            else:
+                sys_meta_rows.append(f"system/system/system_ext/{rel}\t{rest}")
+    if sys_meta_rows:
+        (meta_out / "system.tsv").write_text("\n".join(sys_meta_rows) + "\n", encoding="utf-8", newline="\n")
+
+    for pname, src_m in (("product", s26_meta.get("product")), ("vendor", m51_meta.get("vendor")), ("odm", m51_meta.get("odm"))):
+        if src_m and Path(src_m).exists():
+            shutil.copy2(src_m, meta_out / f"{pname}.tsv")
+
 
 def install_vndk_v30(work_dir: Path, m51_sys_dir: Path) -> None:
     print("Installing VNDK v30 APEX from M51 stock system...")
@@ -424,6 +449,38 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
         work_dir / "vendor/etc/selinux/vendor_sepolicy.cil",
         work_dir / "odm/etc/selinux/odm_sepolicy.cil",
     ]
+    # Deduplicate property_contexts across system/system_ext/product -> vendor/odm (prevents PropertyInit abort)
+    prop_files = [
+        work_dir / "system/system/etc/selinux/plat_property_contexts",
+        work_dir / "system/system/system_ext/etc/selinux/system_ext_property_contexts",
+        work_dir / "product/etc/selinux/product_property_contexts",
+        work_dir / "vendor/etc/selinux/vendor_property_contexts",
+        work_dir / "odm/etc/selinux/odm_property_contexts",
+    ]
+    seen_prop_keys: set[tuple[str, bool]] = set()
+    for pf in prop_files:
+        if not pf.exists():
+            continue
+        out_p_lines: list[str] = []
+        removed = 0
+        for ln in pf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            st = ln.strip()
+            if not st or st.startswith("#"):
+                out_p_lines.append(ln)
+                continue
+            toks = st.split()
+            key = toks[0]
+            is_exact = ("exact" in toks)
+            if (key, is_exact) in seen_prop_keys:
+                out_p_lines.append(f"#SEC_DUPLICATE: {ln}")
+                removed += 1
+            else:
+                seen_prop_keys.add((key, is_exact))
+                out_p_lines.append(ln)
+        if removed:
+            pf.write_text("\n".join(out_p_lines) + "\n", encoding="utf-8", newline="\n")
+            print(f"  [+] Commented out {removed} duplicate property_contexts entry/entries in {pf.name}")
+
     existing_cils = [str(p) for p in cil_inputs if p.exists()]
     with tempfile.TemporaryDirectory() as td:
         subprocess.run(
@@ -462,18 +519,16 @@ def apply_dfe_erofs_fstab_and_init(work_dir: Path, m51_sys_dir: Path) -> None:
             lines = txt.splitlines()
             out_lines: list[str] = []
             added_erofs = False
-            logical_mounts = ("system", "product", "vendor", "odm")
+            logical_mounts = ("system", "product", "vendor", "odm", "system_ext")
             for ln in lines:
                 stripped = ln.strip()
                 first_col = stripped.split()[0] if stripped and not stripped.startswith("#") else ""
                 if first_col in logical_mounts:
                     if not added_erofs:
-                        for part in logical_mounts:
+                        for part in ("system", "product", "vendor", "odm"):
                             out_lines.append(f"{part}\t/{part}\terofs\tro\twait,logical,first_stage_mount")
                         added_erofs = True
-                    # Keep ext4 fallback right after erofs
-                    if "ext4" in stripped or "f2fs" in stripped:
-                        out_lines.append(ln)
+                    # Do NOT keep duplicate ext4/f2fs logical lines (causes first_stage_init -EBUSY panic on /product)
                 else:
                     out_lines.append(ln)
             txt = "\n".join(out_lines) + "\n"
@@ -679,6 +734,7 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
 
     _set_prop(prd_prop, "ro.build.version.oneui", "90500")
     _set_prop(prd_prop, "ro.build.version.sep", "180500")
+    _set_prop(prd_prop, "ro.frp.pst", None)
 
     vnd_updates = {
         "ro.build.version.oneui": "90500",

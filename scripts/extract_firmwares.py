@@ -62,17 +62,70 @@ def extract_super_partitions(ap_tar: Path, work_dir: Path) -> dict[str, Path]:
     return {p.stem: p for p in sorted(parts_dir.glob("*.img"))}
 
 
-def extract_erofs(img_path: Path, out_dir: Path) -> None:
+def _dump_fs_meta(root_dir: Path, meta_tsv: Path, use_sudo: bool = False) -> None:
+    """Capture original Android UID/GID/mode/security.capability before chowning to CI user."""
+    py_script = (
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "root = Path(sys.argv[1])\n"
+        "out = Path(sys.argv[2])\n"
+        "rows = []\n"
+        "def rec(p, rel):\n"
+        "    st = os.lstat(p)\n"
+        "    cap = ''\n"
+        "    if not os.path.islink(p):\n"
+        "        try:\n"
+        "            cap = os.getxattr(p, b'security.capability', follow_symlinks=False).hex()\n"
+        "        except OSError:\n"
+        "            pass\n"
+        "    rows.append(f'{rel}\\t{st.st_uid}\\t{st.st_gid}\\t{st.st_mode & 0o7777:04o}\\t{cap}')\n"
+        "rec(root, '.')\n"
+        "for cur, dirs, files in os.walk(root, followlinks=False):\n"
+        "    cp = Path(cur)\n"
+        "    for name in dirs + files:\n"
+        "        fp = cp / name\n"
+        "        rec(fp, fp.relative_to(root).as_posix())\n"
+        "out.parent.mkdir(parents=True, exist_ok=True)\n"
+        "out.write_text('\\n'.join(rows) + '\\n', encoding='utf-8')\n"
+    )
+    cmd = (["sudo"] if use_sudo else []) + ["python3", "-c", py_script, str(root_dir), str(meta_tsv)]
+    run(cmd)
+    if use_sudo:
+        user = os.environ.get("USER", "runner")
+        subprocess.run(["sudo", "chown", f"{user}:{user}", str(meta_tsv)], check=False)
+
+
+def _make_user_writable(out_dir: Path, use_sudo: bool) -> None:
+    user = os.environ.get("USER", "runner")
+    if use_sudo:
+        run(["sudo", "chown", "-hR", f"{user}:{user}", str(out_dir)])
+    run(["find", str(out_dir), "-type", "d", "-exec", "chmod", "u+rwx", "{}", "+"])
+    run(["find", str(out_dir), "-type", "f", "-exec", "chmod", "u+rw", "{}", "+"])
+
+
+def extract_erofs(img_path: Path, out_dir: Path, meta_tsv: Path | None = None) -> None:
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    run(["fsck.erofs", f"--extract={out_dir}", str(img_path)])
+    use_sudo = os.geteuid() != 0 and shutil.which("sudo") is not None
+    sudo_p = ["sudo"] if use_sudo else []
+    res = subprocess.run(
+        sudo_p + ["fsck.erofs", f"--extract={out_dir}", "--xattrs", "--preserve", str(img_path)],
+        check=False,
+    )
+    if res.returncode != 0:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        run(sudo_p + ["fsck.erofs", f"--extract={out_dir}", "--preserve", str(img_path)])
+    if meta_tsv is not None:
+        _dump_fs_meta(out_dir, meta_tsv, use_sudo=use_sudo)
+    _make_user_writable(out_dir, use_sudo=use_sudo)
 
 
-def extract_ext4_or_erofs(img_path: Path, out_dir: Path) -> None:
+def extract_ext4_or_erofs(img_path: Path, out_dir: Path, meta_tsv: Path | None = None) -> None:
     ft = subprocess.check_output(["file", str(img_path)], text=True)
     if "EROFS" in ft:
-        extract_erofs(img_path, out_dir)
+        extract_erofs(img_path, out_dir, meta_tsv=meta_tsv)
         return
     if out_dir.exists():
         shutil.rmtree(out_dir)
@@ -82,17 +135,21 @@ def extract_ext4_or_erofs(img_path: Path, out_dir: Path) -> None:
         mp = out_dir.parent / f".mnt_{out_dir.name}"
         mp.mkdir(parents=True, exist_ok=True)
         sudo_prefix = [] if os.geteuid() == 0 else ["sudo"]
+        use_sudo = bool(sudo_prefix)
         try:
             run(sudo_prefix + ["mount", "-o", "loop,ro", str(img_path), str(mp)])
             run(sudo_prefix + ["cp", "-a", f"{mp}/.", str(out_dir)])
-            if sudo_prefix:
-                user = os.environ.get("USER", "runner")
-                run(["sudo", "chown", "-R", f"{user}:{user}", str(out_dir)])
+            shutil.rmtree(out_dir / "lost+found", ignore_errors=True)
+            if meta_tsv is not None:
+                _dump_fs_meta(out_dir, meta_tsv, use_sudo=use_sudo)
+            _make_user_writable(out_dir, use_sudo=use_sudo)
         finally:
             subprocess.run(sudo_prefix + ["umount", str(mp)], check=False)
             shutil.rmtree(mp, ignore_errors=True)
     else:
         run(["debugfs", "-R", f"rdump / {out_dir}", str(img_path)])
+        if meta_tsv is not None:
+            _dump_fs_meta(out_dir, meta_tsv, use_sudo=False)
 
 
 def extract_s26u(s26u_zip: Path, out_root: Path) -> dict[str, Path]:
@@ -112,47 +169,20 @@ def extract_s26u(s26u_zip: Path, out_root: Path) -> dict[str, Path]:
 
     parts = extract_super_partitions(ap_path, s26_dir)
     ap_path.unlink(missing_ok=True)
-    fs_out = {}
+    fs_out: dict[str, Path | dict[str, Path]] = {}
+    meta_map: dict[str, Path] = {}
     for pname in ["system_a", "product_a", "system_ext_a"]:
         if pname not in parts:
             raise RuntimeError(f"Missing {pname} in S26U super")
         short = pname[:-2]
         dest = s26_dir / short
-        extract_erofs(parts[pname], dest)
+        meta_tsv = s26_dir / f"fs_meta_{short}.tsv"
+        extract_erofs(parts[pname], dest, meta_tsv=meta_tsv)
         parts[pname].unlink(missing_ok=True)
         fs_out[short] = dest
+        meta_map[short] = meta_tsv
 
-    if "vendor_a" in parts:
-        v_tmp = s26_dir / "_vendor_tmp"
-        extract_erofs(parts["vendor_a"], v_tmp)
-        parts["vendor_a"].unlink(missing_ok=True)
-        v_keep = s26_dir / "vendor_blobs"
-        if v_keep.exists():
-            shutil.rmtree(v_keep)
-        v_keep.mkdir(parents=True, exist_ok=True)
-        keep_rel = [
-            "bin/hw/vendor.samsung.hardware.vibrator-service",
-            "etc/init/vendor.samsung.hardware.vibrator-default.rc",
-            "etc/vintf/manifest/vendor.samsung.hardware.vibrator-default.xml",
-            "lib64/libawlcc.so",
-            "lib64/android.hardware.vibrator-V3-ndk.so",
-            "lib64/vendor.samsung.hardware.vibrator-V5-ndk.so",
-            "etc/midas",
-            "etc/saiv",
-            "etc/singletake",
-            "saiv",
-        ]
-        for rel in keep_rel:
-            src_p = v_tmp / rel
-            if src_p.exists():
-                dst_p = v_keep / rel
-                dst_p.parent.mkdir(parents=True, exist_ok=True)
-                if src_p.is_dir():
-                    shutil.copytree(src_p, dst_p, symlinks=True, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(src_p, dst_p)
-        shutil.rmtree(v_tmp, ignore_errors=True)
-        fs_out["vendor_blobs"] = v_keep
+    fs_out["meta"] = meta_map
 
     for left in (s26_dir / "parts").glob("*.img"):
         left.unlink(missing_ok=True)
@@ -172,13 +202,18 @@ def extract_m51(m51_zip: Path, out_root: Path) -> dict[str, Path]:
     csc_tar = sorted(tars.glob("CSC_*.tar*"))[0]
 
     parts = extract_super_partitions(ap_tar, m51_dir)
-    fs_out = {}
+    fs_out: dict[str, Path | dict[str, Path]] = {}
+    meta_map: dict[str, Path] = {}
     for pname in ["vendor", "odm", "system", "product"]:
         if pname in parts and parts[pname].stat().st_size > 0:
             dest = m51_dir / pname
-            extract_ext4_or_erofs(parts[pname], dest)
+            meta_tsv = (m51_dir / f"fs_meta_{pname}.tsv") if pname in ("vendor", "odm") else None
+            extract_ext4_or_erofs(parts[pname], dest, meta_tsv=meta_tsv)
             fs_out[pname] = dest
+            if meta_tsv is not None:
+                meta_map[pname] = meta_tsv
             parts[pname].unlink(missing_ok=True)
+    fs_out["meta"] = meta_map
 
     # Extract BL/CP/optics/prism/vbmeta/boot/dtbo directly for TWRP flasher
     fw_out = m51_dir / "firmware_bins"
@@ -221,9 +256,12 @@ def main() -> int:
     with zipfile.ZipFile(sources["kernel_zip"]) as zf:
         zf.extractall(lp_dir)
 
+    def _ser(d: dict) -> dict:
+        return {k: ({ik: str(iv) for ik, iv in v.items()} if isinstance(v, dict) else str(v)) for k, v in d.items()}
+
     layout = {
-        "s26u": {k: str(v) for k, v in s26_paths.items()},
-        "m51": {k: str(v) for k, v in m51_paths.items()},
+        "s26u": _ser(s26_paths),
+        "m51": _ser(m51_paths),
         "kernel_dir": str(lp_dir),
     }
     (args.out_dir / "extracted_layout.json").write_text(json.dumps(layout, indent=2), encoding="utf-8")
