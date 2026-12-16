@@ -351,10 +351,10 @@ def _validate_erofs_inline_bounds(img_path: Path) -> int:
 
             if version == 0:
                 i_size = struct.unpack_from("<I", hdr, 8)[0]
-                i_u = struct.unpack_from("<I", hdr, 20)[0]
+                i_u = struct.unpack_from("<I", hdr, 16)[0]
             else:
-                i_size = struct.unpack_from("<Q", hdr, 16)[0]
-                i_u = struct.unpack_from("<I", hdr, 40)[0]
+                i_size = struct.unpack_from("<Q", hdr, 8)[0]
+                i_u = struct.unpack_from("<I", hdr, 16)[0]
 
             tail = i_size % blksize
             if datalayout == 2 and tail > 0:
@@ -381,6 +381,8 @@ def _validate_erofs_inline_bounds(img_path: Path) -> int:
                         continue
                     _nid0, nameoff0, _ft0, _r0 = struct.unpack_from("<QHBB", chunk, 0)
                     count = nameoff0 // 12
+                    if nameoff0 < 12 or nameoff0 > len(chunk):
+                        raise RuntimeError(f"{img_path.name}: corrupt dirent header in {path} (nameoff0={nameoff0})")
                     for j in range(count):
                         cnid, noff, _ft, _res = struct.unpack_from("<QHBB", chunk, j * 12)
                         if j + 1 < count:
