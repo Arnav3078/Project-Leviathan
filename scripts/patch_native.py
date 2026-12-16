@@ -9,14 +9,19 @@ Applies verified, symbol-and-disassembly-driven patches (no blind offsets):
   - system/system/bin/netd: bypass 4.14 kernel checks in MobileBBController
   - system/system/bin/surfaceflinger: remove first_api_level < 34 gate on display extensions
   - system/system/lib64/libmeminfo.so: neutralize 4.14 BPF GPU memory tracking aborts
+  - system/system/bin/netbpfload: extract from tethering APEX & bypass 4.19..6.1 kernel gate
+  - system/system/bin/vold: bypass DFE-incompatible /data/sec_pass class-C bindmount failure
 """
 
 from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import struct
 import subprocess
+import tempfile
+import zipfile
 from pathlib import Path
 
 
@@ -73,6 +78,75 @@ def _objdump_lines(path: Path, start: int | None = None, stop: int | None = None
         cmd.append(f"--stop-address=0x{stop:x}")
     cmd.append(str(path))
     return subprocess.check_output(cmd, text=True).splitlines()
+
+
+def _offset_to_vaddr(elf_bytes: bytes, file_off: int) -> int:
+    """Map an ELF file offset inside a PT_LOAD segment to its virtual address."""
+    e_phoff = struct.unpack_from("<Q", elf_bytes, 0x20)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", elf_bytes, 0x36)
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = struct.unpack_from(
+            "<IIQQQQQQ", elf_bytes, off
+        )
+        if p_type == 1 and p_offset <= file_off < p_offset + p_filesz:
+            return p_vaddr + (file_off - p_offset)
+    raise RuntimeError(f"File offset 0x{file_off:x} not mapped in any PT_LOAD segment")
+
+
+def _find_str_vaddrs(elf_bytes: bytes, marker: bytes) -> list[int]:
+    """Find all virtual addresses of exact literal byte string in ELF PT_LOAD data."""
+    hits: list[int] = []
+    pos = 0
+    while True:
+        idx = elf_bytes.find(marker, pos)
+        if idx < 0:
+            break
+        hits.append(_offset_to_vaddr(elf_bytes, idx))
+        pos = idx + 1
+    if not hits:
+        raise RuntimeError(f"String marker {marker!r} not found in ELF")
+    return hits
+
+
+def _find_str_vaddr(elf_bytes: bytes, marker: bytes) -> int:
+    """Find virtual address of first occurrence of literal byte string in ELF PT_LOAD data."""
+    return _find_str_vaddrs(elf_bytes, marker)[0]
+
+
+def _find_adrp_add_sites(lines: list[str], str_vaddr: int, reg: str | None = None) -> list[tuple[int, int]]:
+    """Return list of (adrp_va, add_va) instruction pairs referencing str_vaddr."""
+    page = str_vaddr & ~0xFFF
+    page_off = str_vaddr & 0xFFF
+    reg_pat = re.escape(reg) if reg else r"x\d+"
+    adrp_pat = re.compile(rf"^\s*([0-9a-f]+):\s+[0-9a-f]{{8}}\s+adrp\s+({reg_pat}),\s+(?:0x)?{page:x}\b")
+    hits: list[tuple[int, int]] = []
+    for i, line in enumerate(lines):
+        m = adrp_pat.match(line)
+        if not m:
+            continue
+        adrp_va = int(m.group(1), 16)
+        r = m.group(2)
+        if page_off == 0:
+            hits.append((adrp_va, adrp_va))
+            continue
+        add_pat = re.compile(
+            rf"^\s*([0-9a-f]+):\s+[0-9a-f]{{8}}\s+add\s+{re.escape(r)},\s+{re.escape(r)},\s+#0x{page_off:x}\b"
+        )
+        for j in range(i + 1, min(i + 5, len(lines))):
+            m2 = add_pat.match(lines[j])
+            if m2:
+                hits.append((adrp_va, int(m2.group(1), 16)))
+                break
+    return hits
+
+
+def _encode_arm64_b(site_va: int, target_va: int) -> bytes:
+    """Encode an unconditional AArch64 branch (B <target_va>) at site_va."""
+    delta = (target_va - site_va) >> 2
+    if delta < -(1 << 25) or delta >= (1 << 25):
+        raise ValueError(f"AArch64 B branch out of range: 0x{site_va:x} -> 0x{target_va:x}")
+    return struct.pack("<I", 0x14000000 | (delta & 0x03FFFFFF))
 
 
 def patch_composer(vendor_dir: Path) -> None:
@@ -469,6 +543,159 @@ def patch_libprocessgroup_setup(system_dir: Path) -> None:
     target.write_bytes(data)
 
 
+
+def patch_netbpfload(system_dir: Path) -> None:
+    """Extract netbpfload from tethering APEX to /system/bin/netbpfload & bypass >4.14 kernel gates."""
+    apex_path = system_dir / "system/apex/com.google.android.tethering_compressed.apex"
+    dst = system_dir / "system/bin/netbpfload"
+    if apex_path.exists():
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            orig_apex = td_p / "original_apex"
+            with zipfile.ZipFile(apex_path, "r") as zf:
+                orig_apex.write_bytes(zf.read("original_apex"))
+            payload_img = td_p / "apex_payload.img"
+            with zipfile.ZipFile(orig_apex, "r") as zf:
+                payload_img.write_bytes(zf.read("apex_payload.img"))
+            if dst.exists():
+                dst.unlink()
+            subprocess.run(
+                [shutil.which("debugfs") or "/usr/sbin/debugfs", "-R", f"dump ./bin/netbpfload {dst}", str(payload_img)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+        if not dst.exists() or dst.stat().st_size == 0:
+            raise RuntimeError(f"Failed to extract bin/netbpfload from {apex_path}")
+        dst.chmod(0o755)
+    elif not dst.exists():
+        raise FileNotFoundError(f"Missing both {apex_path} and {dst}")
+
+    data = bytearray(dst.read_bytes())
+    _, to_off = _elf_vaddr_map(data)
+    lines = _objdump_lines(dst)
+
+    v419_str = _find_str_vaddr(data, b"Android V requires kernel 4.19.\x00")
+    v419_refs = _find_adrp_add_sites(lines, v419_str, "x2")
+    if len(v419_refs) != 1:
+        raise RuntimeError(f"netbpfload: expected 1 ref to Android V 4.19 string, found {len(v419_refs)}")
+    ref_idx = next(i for i, l in enumerate(lines) if re.match(rf"^\s*{v419_refs[0][0]:x}:", l))
+
+    site_idx = None
+    reg_v = None
+    for j in range(ref_idx - 1, max(ref_idx - 9, -1), -1):
+        m_hi = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{8}\s+(b\.hi|b)\s+([0-9a-f]+)", lines[j])
+        m_ld = re.match(r"^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+ldrb\s+(w\d+),", lines[j - 1]) if j > 0 else None
+        if m_hi and m_ld:
+            site_idx = j
+            reg_v = m_ld.group(1)
+            break
+    if site_idx is None or reg_v is None:
+        raise RuntimeError("netbpfload: could not locate 4.19 ldrb/b.hi kernel gate site")
+    site_va = int(lines[site_idx].split(":")[0].strip(), 16)
+
+    lts_va = None
+    for k in range(site_idx + 1, min(site_idx + 70, len(lines) - 1)):
+        m_cbz = re.match(rf"^\s*([0-9a-f]+):\s+[0-9a-f]{{8}}\s+cbz\s+{re.escape(reg_v)},", lines[k])
+        if m_cbz and "\tbl\t" in lines[k + 1]:
+            lts_va = int(m_cbz.group(1), 16)
+            break
+    if lts_va is None:
+        raise RuntimeError(f"netbpfload: could not locate post-gate `cbz {reg_v}` / `bl isLtsKernel` target")
+
+    patch_bytes = _encode_arm64_b(site_va, lts_va)
+    site_off = to_off(site_va)
+    if data[site_off : site_off + 4] == patch_bytes:
+        print(f"  [=] netbpfload at 0x{site_va:x} -> b 0x{lts_va:x} already patched")
+    else:
+        data[site_off : site_off + 4] = patch_bytes
+        dst.write_bytes(data)
+        print(f"  [+] netbpfload: bypassed 4.19..6.1 kernel version gates (0x{site_va:x} -> b 0x{lts_va:x})")
+
+    rc_path = system_dir / "system/etc/init/netbpfload.rc"
+    if not rc_path.exists():
+        raise FileNotFoundError(f"Missing netbpfload.rc: {rc_path}")
+    rc_txt = rc_path.read_text(encoding="utf-8")
+    if not rc_txt.startswith("# 2026 "):
+        raise RuntimeError(f"Unexpected netbpfload.rc header: {rc_txt.splitlines()[0]!r}")
+    if "exec_start bpfloader_m51" not in rc_txt:
+        if "exec_start bpfloader" not in rc_txt:
+            raise RuntimeError("netbpfload.rc missing 'exec_start bpfloader'")
+        rc_txt = rc_txt.replace("exec_start bpfloader", "exec_start bpfloader_m51", 1)
+    if "service bpfloader_m51 " not in rc_txt:
+        rc_txt = rc_txt.rstrip() + """
+
+service bpfloader_m51 /system/bin/netbpfload
+    disabled
+    capabilities CHOWN SYS_ADMIN NET_ADMIN SYSLOG
+    group root graphics network_stack net_admin net_bw_acct net_bw_stats net_raw system
+    user root
+    file /dev/kmsg w
+    rlimit memlock 1073741824 1073741824
+    oneshot
+    reboot_on_failure reboot,bpfloader-failed
+"""
+    rc_path.write_text(rc_txt, encoding="utf-8", newline="\n")
+    print("  [+] netbpfload.rc: wired exec_start bpfloader_m51 -> /system/bin/netbpfload")
+
+
+def patch_vold(system_dir: Path) -> None:
+    """Bypass DFE-incompatible /data/sec_pass (class C keep bindmount) check in vold init_user0."""
+    target = system_dir / "system/bin/vold"
+    if not target.exists():
+        raise FileNotFoundError(f"Missing vold binary: {target}")
+    data = bytearray(target.read_bytes())
+    _, to_off = _elf_vaddr_map(data)
+
+    err_str = _find_str_vaddr(data, b"<3>FsCrypt: Failed to prepare keep BindMount for user 0, class C\x00")
+    sec_pass_strs = _find_str_vaddrs(data, b"/data/sec_pass\x00")
+
+    lines = _objdump_lines(target)
+    err_refs = _find_adrp_add_sites(lines, err_str, "x1")
+    if len(err_refs) != 1:
+        raise RuntimeError(f"vold: expected 1 ref to keep BindMount error string, found {len(err_refs)}")
+    err_va = err_refs[0][0]
+    err_idx = next(i for i, l in enumerate(lines) if re.match(rf"^\s*{err_va:x}:", l))
+
+    ret1_va = None
+    saw_fail_zero = False
+    for k in range(err_idx + 1, min(err_idx + 35, len(lines))):
+        if re.search(r"\bmov\s+w0,\s+wzr\b", lines[k]):
+            saw_fail_zero = True
+        elif saw_fail_zero and re.search(r"\bmov\s+w0,\s+#0x1\b", lines[k]):
+            m_prev = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{8}\s+bl\s+", lines[k - 1])
+            m_cur = re.match(r"^\s*([0-9a-f]+):", lines[k])
+            ret1_va = int(m_prev.group(1), 16) if m_prev else int(m_cur.group(1), 16)
+            break
+    if ret1_va is None:
+        raise RuntimeError("vold: could not locate success `mov w0, #0x1` return block after keep BindMount")
+
+    sp_refs = sorted(
+        [(a, b) for va in sec_pass_strs for (a, b) in _find_adrp_add_sites(lines, va, "x1") if err_va - 0x700 < a < err_va]
+    )
+    if not sp_refs:
+        raise RuntimeError("vold: could not find /data/sec_pass reference in keep BindMount function")
+    first_sp_va = sp_refs[0][0]
+    sp_idx = next(i for i, l in enumerate(lines) if re.match(rf"^\s*{first_sp_va:x}:", l))
+    site_va = None
+    for j in range(sp_idx - 1, max(sp_idx - 5, -1), -1):
+        if re.search(r"\b(?:adrp\s+x0,|b\s+[0-9a-f]+)", lines[j]):
+            site_va = int(lines[j].split(":")[0].strip(), 16)
+            break
+    if site_va is None:
+        raise RuntimeError(f"vold: could not locate StringPrintf/branch site before /data/sec_pass at 0x{first_sp_va:x}")
+
+    patch_bytes = _encode_arm64_b(site_va, ret1_va)
+    site_off = to_off(site_va)
+    if data[site_off : site_off + 4] == patch_bytes:
+        print(f"  [=] vold at 0x{site_va:x} -> b 0x{ret1_va:x} already patched")
+    else:
+        data[site_off : site_off + 4] = patch_bytes
+        target.write_bytes(data)
+        print(f"  [+] vold: bypassed /data/sec_pass keep BindMount (0x{site_va:x} -> b 0x{ret1_va:x})")
+
+
 def patch_native(work_dir: Path) -> None:
     system_dir = work_dir / "system"
     vendor_dir = work_dir / "vendor"
@@ -481,6 +708,8 @@ def patch_native(work_dir: Path) -> None:
     patch_libmeminfo(system_dir)
     patch_libstagefright(system_dir, vendor_dir)
     patch_libprocessgroup_setup(system_dir)
+    patch_netbpfload(system_dir)
+    patch_vold(system_dir)
     print("Native ELF patching complete.")
 
 

@@ -580,6 +580,23 @@ def validate_pre_pack(work_dir: Path) -> None:
         raise RuntimeError("vendor/default.prop missing cleared ro.vendor.product.cpu.abilist32=")
     print("  [PASS] 32-bit linker/ld.config32.txt, zygote64, and AIDL vibrator shim verified")
 
+    # 4. netbpfload & vold M51 compatibility checks
+    bpf_bin = work_dir / "system/system/bin/netbpfload"
+    bpf_rc = work_dir / "system/system/etc/init/netbpfload.rc"
+    plat_fc = work_dir / "system/system/etc/selinux/plat_file_contexts"
+    if not bpf_bin.exists():
+        raise FileNotFoundError("Patched /system/bin/netbpfload missing")
+    rc_txt = bpf_rc.read_text(encoding="utf-8", errors="ignore")
+    if (
+        not rc_txt.startswith("# 2026 ")
+        or "exec_start bpfloader_m51" not in rc_txt
+        or "service bpfloader_m51 /system/bin/netbpfload" not in rc_txt
+    ):
+        raise RuntimeError("system/etc/init/netbpfload.rc missing M51 bpfloader_m51 wiring or version header")
+    if "/system/bin/netbpfload" not in plat_fc.read_text(encoding="utf-8", errors="ignore"):
+        raise RuntimeError("plat_file_contexts missing /system/bin/netbpfload u:object_r:bpfloader_exec:s0")
+    print("  [PASS] M51 netbpfload, netbpfload.rc, and SELinux context verified")
+
 
 def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:
     """Run post-pack validation checks: ownership, boot.img header/ramdisk, super budget."""

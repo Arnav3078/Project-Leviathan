@@ -692,6 +692,9 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
             "/dev/genlock             u:object_r:gpu_device:s0\n"
         )
         plat_fc.write_text(fc_txt, encoding="utf-8", newline="\n")
+    if "/system/bin/netbpfload" not in fc_txt:
+        fc_txt = fc_txt.rstrip() + "\n/system/bin/netbpfload\tu:object_r:bpfloader_exec:s0\n"
+        plat_fc.write_text(fc_txt, encoding="utf-8", newline="\n")
 
     if "(type ion_device)" in p_txt and "leviathan_ion_" not in p_txt:
         def _has_dom(dom: str) -> bool:
