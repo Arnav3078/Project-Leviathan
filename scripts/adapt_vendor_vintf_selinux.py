@@ -449,37 +449,53 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
         work_dir / "vendor/etc/selinux/vendor_sepolicy.cil",
         work_dir / "odm/etc/selinux/odm_sepolicy.cil",
     ]
-    # Deduplicate property_contexts across system/system_ext/product -> vendor/odm (prevents PropertyInit abort)
-    prop_files = [
-        work_dir / "system/system/etc/selinux/plat_property_contexts",
-        work_dir / "system/system/system_ext/etc/selinux/system_ext_property_contexts",
-        work_dir / "product/etc/selinux/product_property_contexts",
-        work_dir / "vendor/etc/selinux/vendor_property_contexts",
-        work_dir / "odm/etc/selinux/odm_property_contexts",
-    ]
-    seen_prop_keys: set[tuple[str, bool]] = set()
-    for pf in prop_files:
-        if not pf.exists():
-            continue
-        out_p_lines: list[str] = []
-        removed = 0
-        for ln in pf.read_text(encoding="utf-8", errors="ignore").splitlines():
-            st = ln.strip()
-            if not st or st.startswith("#"):
-                out_p_lines.append(ln)
+    # Deduplicate property_contexts, service_contexts & hwservice_contexts across partitions
+    for ctx_group, cfiles in (
+        ("property_contexts", [
+            work_dir / "system/system/etc/selinux/plat_property_contexts",
+            work_dir / "system/system/system_ext/etc/selinux/system_ext_property_contexts",
+            work_dir / "product/etc/selinux/product_property_contexts",
+            work_dir / "vendor/etc/selinux/vendor_property_contexts",
+            work_dir / "odm/etc/selinux/odm_property_contexts",
+        ]),
+        ("service_contexts", [
+            work_dir / "system/system/etc/selinux/plat_service_contexts",
+            work_dir / "system/system/system_ext/etc/selinux/system_ext_service_contexts",
+            work_dir / "product/etc/selinux/product_service_contexts",
+            work_dir / "vendor/etc/selinux/vendor_service_contexts",
+            work_dir / "odm/etc/selinux/odm_service_contexts",
+        ]),
+        ("hwservice_contexts", [
+            work_dir / "system/system/etc/selinux/plat_hwservice_contexts",
+            work_dir / "system/system/system_ext/etc/selinux/system_ext_hwservice_contexts",
+            work_dir / "product/etc/selinux/product_hwservice_contexts",
+            work_dir / "vendor/etc/selinux/vendor_hwservice_contexts",
+            work_dir / "odm/etc/selinux/odm_hwservice_contexts",
+        ]),
+    ):
+        seen_keys: set[tuple[str, bool]] = set()
+        for cf in cfiles:
+            if not cf.exists():
                 continue
-            toks = st.split()
-            key = toks[0]
-            is_exact = ("exact" in toks)
-            if (key, is_exact) in seen_prop_keys:
-                out_p_lines.append(f"#SEC_DUPLICATE: {ln}")
-                removed += 1
-            else:
-                seen_prop_keys.add((key, is_exact))
-                out_p_lines.append(ln)
-        if removed:
-            pf.write_text("\n".join(out_p_lines) + "\n", encoding="utf-8", newline="\n")
-            print(f"  [+] Commented out {removed} duplicate property_contexts entry/entries in {pf.name}")
+            out_lines: list[str] = []
+            removed = 0
+            for ln in cf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                st = ln.strip()
+                if not st or st.startswith("#"):
+                    out_lines.append(ln)
+                    continue
+                toks = st.split()
+                key = toks[0]
+                is_exact = ("exact" in toks) if ctx_group == "property_contexts" else False
+                if (key, is_exact) in seen_keys:
+                    out_lines.append(f"#SEC_DUPLICATE: {ln}")
+                    removed += 1
+                else:
+                    seen_keys.add((key, is_exact))
+                    out_lines.append(ln)
+            if removed:
+                cf.write_text("\n".join(out_lines) + "\n", encoding="utf-8", newline="\n")
+                print(f"  [+] Commented out {removed} duplicate {ctx_group} entry/entries in {cf.name}")
 
     existing_cils = [str(p) for p in cil_inputs if p.exists()]
     with tempfile.TemporaryDirectory() as td:
