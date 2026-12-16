@@ -576,6 +576,7 @@ def patch_netbpfload(system_dir: Path) -> None:
     _, to_off = _elf_vaddr_map(data)
     lines = _objdump_lines(dst)
 
+    # 1. Bypass OS kernel-version gates (4.19..6.1) while preserving w9 (isAtLeastV) AND x20 (feature base)
     v419_str = _find_str_vaddr(data, b"Android V requires kernel 4.19.\x00")
     v419_refs = _find_adrp_add_sites(lines, v419_str, "x2")
     if len(v419_refs) != 1:
@@ -595,24 +596,74 @@ def patch_netbpfload(system_dir: Path) -> None:
         raise RuntimeError("netbpfload: could not locate 4.19 ldrb/b.hi kernel gate site")
     site_va = int(lines[site_idx].split(":")[0].strip(), 16)
 
-    lts_va = None
-    for k in range(site_idx + 1, min(site_idx + 70, len(lines) - 1)):
-        m_cbz = re.match(rf"^\s*([0-9a-f]+):\s+[0-9a-f]{{8}}\s+cbz\s+{re.escape(reg_v)},", lines[k])
-        if m_cbz and "\tbl\t" in lines[k + 1]:
-            lts_va = int(m_cbz.group(1), 16)
+    lts_idx = None
+    for k in range(site_idx + 1, min(site_idx + 75, len(lines) - 1)):
+        if re.match(rf"^\s*[0-9a-f]+:\s+[0-9a-f]{{8}}\s+cbz\s+{re.escape(reg_v)},", lines[k]) and "\tbl\t" in lines[k + 1]:
+            lts_idx = k
             break
-    if lts_va is None:
+    if lts_idx is None:
         raise RuntimeError(f"netbpfload: could not locate post-gate `cbz {reg_v}` / `bl isLtsKernel` target")
+    lts_va = int(lines[lts_idx].split(":")[0].strip(), 16)
 
-    patch_bytes = _encode_arm64_b(site_va, lts_va)
-    site_off = to_off(site_va)
-    if data[site_off : site_off + 4] == patch_bytes:
-        print(f"  [=] netbpfload at 0x{site_va:x} -> b 0x{lts_va:x} already patched")
-    else:
-        data[site_off : site_off + 4] = patch_bytes
+    x20_va = None
+    for k in range(site_idx + 1, lts_idx):
+        m_x20 = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{8}\s+adrp\s+x20,", lines[k])
+        if m_x20:
+            x20_va = int(m_x20.group(1), 16)
+            break
+    if x20_va is None or x20_va + 4 >= lts_va:
+        raise RuntimeError("netbpfload: could not locate adrp x20 between 4.19 gate and isLtsKernel")
+
+    b1_target = x20_va
+    b2_va = x20_va + 4
+    b1_bytes = _encode_arm64_b(site_va, b1_target)
+    b2_bytes = _encode_arm64_b(b2_va, lts_va)
+    changed = False
+    for va, pb, desc in (
+        (site_va, b1_bytes, f"0x{site_va:x} -> b 0x{b1_target:x} (keep x20)"),
+        (b2_va, b2_bytes, f"0x{b2_va:x} -> b 0x{lts_va:x} (skip 5.4..6.1)"),
+    ):
+        off = to_off(va)
+        if data[off : off + 4] == pb:
+            print(f"  [=] netbpfload gate {desc} already patched")
+        else:
+            data[off : off + 4] = pb
+            changed = True
+            print(f"  [+] netbpfload: {desc}")
+
+    # 2. Make missing /proc/sys/net/core/bpf_jit_* sysctls non-fatal on 4.14 kernels
+    nop_bytes = bytes.fromhex("1f2003d5")
+    for sysctl in (b"/proc/sys/net/core/bpf_jit_enable\x00", b"/proc/sys/net/core/bpf_jit_kallsyms\x00"):
+        s_va = _find_str_vaddr(data, sysctl)
+        s_refs = _find_adrp_add_sites(lines, s_va, "x0")
+        if len(s_refs) != 1:
+            raise RuntimeError(f"netbpfload: expected 1 ref to {sysctl!r}, found {len(s_refs)}")
+        s_idx = next(i for i, l in enumerate(lines) if re.match(rf"^\s*{s_refs[0][0]:x}:", l))
+        bl_idx = next(
+            (j for j in range(s_idx + 1, min(s_idx + 8, len(lines))) if "\tbl\t" in lines[j]),
+            None,
+        )
+        if bl_idx is None:
+            raise RuntimeError(f"netbpfload: no write call found after {sysctl!r}")
+        tbz_idx = next(
+            (j for j in range(bl_idx + 1, min(bl_idx + 5, len(lines))) if re.search(r"(?:\btbz\s+w0,\s+#0,|\bnop\b)", lines[j])),
+            None,
+        )
+        if tbz_idx is None:
+            raise RuntimeError(f"netbpfload: no tbz w0,#0 check found after write for {sysctl!r}")
+        tbz_va = int(lines[tbz_idx].split(":")[0].strip(), 16)
+        tbz_off = to_off(tbz_va)
+        if data[tbz_off : tbz_off + 4] == nop_bytes:
+            print(f"  [=] netbpfload sysctl guard at 0x{tbz_va:x} already nopped")
+        else:
+            data[tbz_off : tbz_off + 4] = nop_bytes
+            changed = True
+            print(f"  [+] netbpfload: made missing {sysctl.decode(errors='ignore').rstrip(chr(0))} non-fatal at 0x{tbz_va:x}")
+
+    if changed:
         dst.write_bytes(data)
-        print(f"  [+] netbpfload: bypassed 4.19..6.1 kernel version gates (0x{site_va:x} -> b 0x{lts_va:x})")
 
+    # 3. Point netbpfload.rc to /system/bin/netbpfload via dedicated bpfloader_m51 service
     rc_path = system_dir / "system/etc/init/netbpfload.rc"
     if not rc_path.exists():
         raise FileNotFoundError(f"Missing netbpfload.rc: {rc_path}")
