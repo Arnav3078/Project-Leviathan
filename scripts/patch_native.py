@@ -410,6 +410,65 @@ def patch_libstagefright(system_dir: Path, vendor_dir: Path) -> None:
         print(f"  [+] Patched ro.product.model -> ro.boot.em.model in {cam_model_hits} vendor camera .so files")
 
 
+def patch_libprocessgroup_setup(system_dir: Path) -> None:
+    """Clear cgroup2 'memory_recursiveprot' mount option unsupported on 4.14 kernels."""
+    target = system_dir / "system/lib64/libprocessgroup_setup.so"
+    if not target.exists():
+        raise FileNotFoundError(f"Missing libprocessgroup_setup.so: {target}")
+    data = bytearray(target.read_bytes())
+    _, to_off = _elf_vaddr_map(data)
+    marker = b"memory_recursiveprot\x00"
+    str_off = bytes(data).find(marker)
+    if str_off < 0:
+        raise RuntimeError("libprocessgroup_setup.so: 'memory_recursiveprot' string not found")
+
+    # Convert file offset in RO segment to vaddr via PT_LOAD
+    str_vaddr: int | None = None
+    e_phoff = struct.unpack_from("<Q", data, 0x20)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 0x36)
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = struct.unpack_from("<IIQQQQQQ", data, off)
+        if p_type == 1 and p_offset <= str_off < p_offset + p_filesz:
+            str_vaddr = p_vaddr + (str_off - p_offset)
+            break
+    if str_vaddr is None:
+        raise RuntimeError("libprocessgroup_setup.so: could not map 'memory_recursiveprot' file offset to vaddr")
+
+    page = str_vaddr & ~0xFFF
+    page_off = str_vaddr & 0xFFF
+    lines = _objdump_lines(target)
+    adrp_pat = re.compile(rf"\badrp\s+x4,\s+(?:0x)?{page:x}\b")
+    hits: list[int] = []
+    for i, line in enumerate(lines):
+        if adrp_pat.search(line):
+            for j in range(i + 1, min(i + 4, len(lines))):
+                if f"add\tx4, x4, #0x{page_off:x}" in lines[j] and any("\tbl\t" in lines[k] for k in range(j + 1, min(j + 4, len(lines)))):
+                    m = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+", lines[j])
+                    if m:
+                        hits.append(int(m.group(1), 16))
+                        break
+    if not hits:
+        # Also allow already-patched binary (mov x4, xzr -> 0xaa1f03e4)
+        for i, line in enumerate(lines):
+            if adrp_pat.search(line) and i + 1 < len(lines) and "mov\tx4, xzr" in lines[i + 1]:
+                m = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+", lines[i + 1])
+                if m:
+                    hits.append(int(m.group(1), 16))
+    if not hits:
+        raise RuntimeError(f"libprocessgroup_setup.so: no adrp/add x4 mount site for 0x{str_vaddr:x}")
+
+    mov_x4_xzr = bytes.fromhex("e4031faa")
+    for vaddr in hits:
+        off = to_off(vaddr)
+        if data[off : off + 4] == mov_x4_xzr:
+            print(f"  [=] libprocessgroup_setup.so at 0x{off:x} already patched")
+            continue
+        data[off : off + 4] = mov_x4_xzr
+        print(f"  [+] libprocessgroup_setup.so: cleared cgroup2 memory_recursiveprot option (mov x4, xzr) at 0x{off:x}")
+    target.write_bytes(data)
+
+
 def patch_native(work_dir: Path) -> None:
     system_dir = work_dir / "system"
     vendor_dir = work_dir / "vendor"
@@ -421,6 +480,7 @@ def patch_native(work_dir: Path) -> None:
     patch_surfaceflinger(system_dir)
     patch_libmeminfo(system_dir)
     patch_libstagefright(system_dir, vendor_dir)
+    patch_libprocessgroup_setup(system_dir)
     print("Native ELF patching complete.")
 
 
