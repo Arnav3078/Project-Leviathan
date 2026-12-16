@@ -50,20 +50,20 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/runner/leviathan-tools
-          key: leviathan-tools-v3-ubuntu2404
+          key: leviathan-tools-v4-ubuntu2404
 
-      - name: Build & Install Toolchain (erofs-utils 1.9, lpmake/lpunpack 37.0.1, apktool 3.0.3, samloader)
+      - name: Build & Install Toolchain (erofs-utils 1.8.4, lpmake/lpunpack 37.0.1, apktool 3.0.3, samloader)
         if: steps.cache-tools.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           TOOLS="/home/runner/leviathan-tools"
           mkdir -p "$TOOLS/bin" /tmp/toolsrc
 
-          # 1. erofs-utils 1.9 (for fsck.erofs --extract + mkfs.erofs -zlz4hc,level=9)
-          curl -fsSL -o /tmp/toolsrc/erofs-utils-1.9.tar.gz \
-            https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.9.tar.gz
-          tar -xf /tmp/toolsrc/erofs-utils-1.9.tar.gz -C /tmp/toolsrc
-          pushd /tmp/toolsrc/erofs-utils-1.9
+          # 1. erofs-utils 1.8.4 (compatible with Linux 4.14 kernel EROFS driver; 1.9 allows cross-block inline symlinks)
+          curl -fsSL -o /tmp/toolsrc/erofs-utils-1.8.4.tar.gz \
+            https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-1.8.4.tar.gz
+          tar -xf /tmp/toolsrc/erofs-utils-1.8.4.tar.gz -C /tmp/toolsrc
+          pushd /tmp/toolsrc/erofs-utils-1.8.4
           ./autogen.sh
           ./configure --prefix="$TOOLS" --enable-lz4 --with-selinux --with-zlib --with-libzstd
           make -j"$(nproc)"

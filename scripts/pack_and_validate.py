@@ -312,6 +312,96 @@ def _apply_android_ownership_and_caps(
     _run(sudo_p + ["python3", "-c", py_script, str(part_dir), part_name, str(meta_tsv or "")])
 
 
+def _validate_erofs_inline_bounds(img_path: Path) -> int:
+    """Verify no EROFS inline symlink/dir/file crosses a block boundary (fatal on Linux 4.14)."""
+    import struct
+
+    with img_path.open("rb") as f:
+        f.seek(1024)
+        sb = f.read(128)
+        magic = struct.unpack_from("<I", sb, 0)[0]
+        if magic != 0xE0F5E1E2:
+            raise RuntimeError(f"{img_path.name}: invalid EROFS superblock magic 0x{magic:08x}")
+        blkszbits = sb[12]
+        blksize = 1 << blkszbits
+        root_nid = struct.unpack_from("<H", sb, 14)[0]
+        meta_blkaddr = struct.unpack_from("<I", sb, 40)[0]
+        meta_base = meta_blkaddr * blksize
+
+        visited: set[int] = set()
+        queue: list[tuple[int, str]] = [(root_nid, "/")]
+        checked = 0
+        violations: list[str] = []
+
+        while queue:
+            nid, path = queue.pop()
+            if nid in visited:
+                continue
+            visited.add(nid)
+            checked += 1
+
+            inode_off = meta_base + nid * 32
+            f.seek(inode_off)
+            hdr = f.read(64)
+            i_format, i_xattr_icount, i_mode = struct.unpack_from("<HHH", hdr, 0)
+            version = i_format & 1
+            datalayout = (i_format >> 1) & 0x7
+            isize = 64 if version else 32
+            xsize = 0 if i_xattr_icount == 0 else 12 + (i_xattr_icount - 1) * 4
+
+            if version == 0:
+                i_size = struct.unpack_from("<I", hdr, 8)[0]
+                i_u = struct.unpack_from("<I", hdr, 20)[0]
+            else:
+                i_size = struct.unpack_from("<Q", hdr, 16)[0]
+                i_u = struct.unpack_from("<I", hdr, 40)[0]
+
+            tail = i_size % blksize
+            if datalayout == 2 and tail > 0:
+                blk_off = inode_off % blksize
+                if blk_off + isize + xsize + tail > blksize:
+                    violations.append(
+                        f"{path} (nid={nid}, mode=0o{i_mode:o}, blk_off={blk_off}, isize={isize}, xsize={xsize}, tail={tail})"
+                    )
+
+            # Traverse uncompressed directories (FLAT_PLAIN=0 or FLAT_INLINE=2)
+            if (i_mode & 0o170000) == 0o040000 and datalayout in (0, 2) and i_size > 0:
+                dir_chunks: list[bytes] = []
+                n_full = i_size // blksize if datalayout == 2 else (i_size + blksize - 1) // blksize
+                for b in range(n_full):
+                    f.seek((i_u + b) * blksize)
+                    want = min(blksize, i_size - b * blksize)
+                    dir_chunks.append(f.read(want))
+                if datalayout == 2 and tail > 0:
+                    f.seek(inode_off + isize + xsize)
+                    dir_chunks.append(f.read(tail))
+
+                for chunk in dir_chunks:
+                    if len(chunk) < 12:
+                        continue
+                    _nid0, nameoff0, _ft0, _r0 = struct.unpack_from("<QHBB", chunk, 0)
+                    count = nameoff0 // 12
+                    for j in range(count):
+                        cnid, noff, _ft, _res = struct.unpack_from("<QHBB", chunk, j * 12)
+                        if j + 1 < count:
+                            nend = struct.unpack_from("<H", chunk, (j + 1) * 12 + 8)[0]
+                        else:
+                            nend = len(chunk)
+                        cname = chunk[noff:nend].split(b"\x00", 1)[0].decode("utf-8", "replace")
+                        if cname in ("", ".", ".."):
+                            continue
+                        if cnid not in visited:
+                            cpath = f"/{cname}" if path == "/" else f"{path}/{cname}"
+                            queue.append((cnid, cpath))
+
+        if violations:
+            preview = "; ".join(violations[:5])
+            raise RuntimeError(
+                f"{img_path.name}: {len(violations)} EROFS inline inode(s) cross 4KB block boundary: {preview}"
+            )
+        return checked
+
+
 def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[dict[str, Path], Path]:
     """Pack {system,product,vendor,odm} into LZ4HC EROFS images and assemble raw super.img."""
     print("=== Packing EROFS Partitions & Dynamic super.img ===")
@@ -332,7 +422,7 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
         mount_pt = "/" if pname == "system" else f"/{pname}"
         cmd = sudo_p + [
             "mkfs.erofs",
-            "-zlz4hc,level=9",
+            "-zlz4hc,9",
             "-b", "4096",
             "-T", "1640995200",
             "--all-time",
@@ -343,12 +433,13 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
         ]
         res = subprocess.run(cmd, text=True)
         if res.returncode != 0:
-            # Older erofs-utils uses -zlz4hc,9 without level=
-            cmd[len(sudo_p) + 1] = "-zlz4hc,9"
+            cmd[len(sudo_p) + 1] = "-zlz4hc,level=9"
             _run(cmd)
         if use_sudo:
             user = os.environ.get("USER", "runner")
             _run(["sudo", "chown", f"{user}:{user}", str(img)])
+        inodes_ok = _validate_erofs_inline_bounds(img)
+        print(f"  [PASS] {pname}.img EROFS inline boundary check passed ({inodes_ok} inodes)")
         part_imgs[pname] = img
         sizes[pname] = img.stat().st_size
 
@@ -466,10 +557,21 @@ def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:
                 seen_ctx.add(k)
     print("  [PASS] Zero duplicate property/service/hwservice contexts across partitions")
 
-    # 3. Vibrator shim binary present, root/shell owned + boot.img header/trailer/ramdisk
+    # 3. Vibrator shim, 32-bit linker/ld.config32, zygote64 props, ownership & boot.img ramdisk
     vib_bin = work_dir / "vendor/bin/hw/android.hardware.vibrator-service.m51"
     if not vib_bin.exists():
         raise FileNotFoundError("M51 AIDL Vibrator shim missing")
+    linker32 = work_dir / "system/system/bin/linker"
+    ldcfg32 = work_dir / "system/system/etc/ld.config32.txt"
+    if not linker32.exists() or not ldcfg32.exists():
+        raise FileNotFoundError("32-bit linker or /system/etc/ld.config32.txt missing for M51 32-bit vendor HALs")
+    if b"/linkerconfig/ld.config.txt\x00" in linker32.read_bytes():
+        raise RuntimeError("32-bit /system/bin/linker still references /linkerconfig/ld.config.txt")
+    vdef = (work_dir / "vendor/default.prop").read_text(encoding="utf-8", errors="ignore")
+    if "ro.zygote=zygote64\n" not in vdef and not vdef.endswith("ro.zygote=zygote64"):
+        raise RuntimeError("vendor/default.prop missing ro.zygote=zygote64 (init.zygote64_32.rc does not exist on S26U)")
+    if "ro.vendor.product.cpu.abilist32=\n" not in vdef:
+        raise RuntimeError("vendor/default.prop missing cleared ro.vendor.product.cpu.abilist32=")
     init_bin = work_dir / "system/system/bin/init"
     if init_bin.exists() and os.lstat(init_bin).st_uid != 0:
         raise RuntimeError(f"Invalid init UID {os.lstat(init_bin).st_uid} (expected 0)")

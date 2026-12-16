@@ -161,6 +161,319 @@ def install_vndk_v30(work_dir: Path, m51_sys_dir: Path) -> None:
     ET.parse(sext_manifest)
 
 
+def _extract_apex_files(apex_path: Path, out_dir: Path, rel_paths: list[str]) -> dict[str, Path]:
+    """Extract specific files from an .apex archive's ext4 apex_payload.img using debugfs."""
+    import zipfile
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    payload = out_dir / f"{apex_path.stem}_payload.img"
+    with zipfile.ZipFile(apex_path) as zf:
+        with zf.open("apex_payload.img") as src, payload.open("wb") as dst:
+            shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
+
+    extracted: dict[str, Path] = {}
+    try:
+        for rel in rel_paths:
+            dst = out_dir / rel.lstrip("/")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            res = subprocess.run(["debugfs", "-R", f"dump {rel} {dst}", str(payload)], capture_output=True, text=True)
+            if res.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+                extracted[rel.lstrip("/")] = dst
+    finally:
+        payload.unlink(missing_ok=True)
+    return extracted
+
+
+def _list_apex_dir_files(apex_path: Path, tmp_dir: Path, inner_dir: str) -> set[str]:
+    """List regular files inside a directory of an .apex ext4 payload via debugfs."""
+    import zipfile
+
+    payload = tmp_dir / f"{apex_path.stem}_ls.img"
+    names: set[str] = set()
+    with zipfile.ZipFile(apex_path) as zf:
+        with zf.open("apex_payload.img") as src, payload.open("wb") as dst:
+            shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
+    try:
+        out = subprocess.check_output(["debugfs", "-R", f"ls -l {inner_dir}", str(payload)], text=True, stderr=subprocess.DEVNULL)
+        for ln in out.splitlines():
+            for tok in re.findall(r"[A-Za-z0-9_.@+-]+\.so", ln):
+                names.add(tok)
+    finally:
+        payload.unlink(missing_ok=True)
+    return names
+
+
+def _elf32_needed(path: Path) -> list[str]:
+    """Parse DT_NEEDED library names from a 32-bit LSB ELF file (no external tools required)."""
+    import struct
+
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return []
+    if len(data) < 52 or data[:5] != b"\x7fELF\x01":
+        return []
+    e_shoff = struct.unpack_from("<I", data, 32)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 46)
+    if not e_shoff or e_shoff + e_shnum * e_shentsize > len(data):
+        return []
+    needed: list[str] = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        _n, sh_type, _f, _a, sh_offset, sh_size, sh_link, _i, _al, _es = struct.unpack_from("<10I", data, off)
+        if sh_type == 6 and sh_link < e_shnum:  # SHT_DYNAMIC
+            l_off = e_shoff + sh_link * e_shentsize
+            str_off, str_sz = struct.unpack_from("<II", data, l_off + 16)
+            dynstr = data[str_off : str_off + str_sz]
+            for j in range(0, sh_size - 7, 8):
+                d_tag, d_val = struct.unpack_from("<iI", data, sh_offset + j)
+                if d_tag == 0:
+                    break
+                if d_tag == 1 and d_val < len(dynstr):
+                    name = dynstr[d_val:].split(b"\x00", 1)[0].decode("utf-8", "ignore")
+                    if name:
+                        needed.append(name)
+    return needed
+
+
+def install_m51_32bit_vendor_support(work_dir: Path, m51_sys_dir: Path, tmp_dir: Path) -> None:
+    """Provide 32-bit Bionic linker + LL-NDK from M51 stock so 32-bit vendor HALs execute on 64-bit S26U system."""
+    print("Installing 32-bit native vendor execution support from M51 stock...")
+    sys_dir = work_dir / "system/system"
+    bin32 = sys_dir / "bin"
+    boot_bin32 = bin32 / "bootstrap"
+    lib32 = sys_dir / "lib"
+    boot_lib32 = lib32 / "bootstrap"
+    lib32.mkdir(parents=True, exist_ok=True)
+    boot_lib32.mkdir(parents=True, exist_ok=True)
+    boot_bin32.mkdir(parents=True, exist_ok=True)
+
+    m51_sys = m51_sys_dir / "system" if (m51_sys_dir / "system/build.prop").exists() else m51_sys_dir
+    apex_tmp = tmp_dir / "m51_rt_apex"
+
+    # 1. Extract 32-bit runtime linker + Bionic libs from M51 stock com.android.runtime.apex
+    m51_rt_apex = m51_sys / "apex/com.android.runtime.apex"
+    rt_files: dict[str, Path] = {}
+    if m51_rt_apex.exists():
+        rt_files = _extract_apex_files(
+            m51_rt_apex,
+            apex_tmp,
+            [
+                "/bin/linker",
+                "/lib/bionic/libc.so",
+                "/lib/bionic/libm.so",
+                "/lib/bionic/libdl.so",
+                "/lib/bionic/libdl_android.so",
+            ],
+        )
+
+    # Also locate M51 bootstrap linker/bionic
+    boot_linker_src = m51_sys / "bin/bootstrap/linker"
+    linker_src = rt_files.get("bin/linker") or (boot_linker_src if boot_linker_src.exists() else None)
+    if linker_src is None or not linker_src.exists():
+        raise FileNotFoundError("32-bit linker not found in M51 stock com.android.runtime.apex or bin/bootstrap/linker")
+
+    # Point 32-bit linker to dedicated /system/etc/ld.config32.txt so 64-bit /linkerconfig stays untouched
+    old_cfg = b"/linkerconfig/ld.config.txt\x00"
+    new_cfg = b"/system/etc/ld.config32.txt\x00"
+    assert len(old_cfg) == len(new_cfg)
+    for src_l, dst_l in (
+        (linker_src, bin32 / "linker"),
+        (boot_linker_src if boot_linker_src.exists() else linker_src, boot_bin32 / "linker"),
+    ):
+        ldata = bytearray(src_l.read_bytes())
+        if old_cfg not in ldata:
+            raise RuntimeError(f"Expected {old_cfg!r} in M51 32-bit {src_l.name} to redirect 32-bit ld.config")
+        ldata = bytearray(bytes(ldata).replace(old_cfg, new_cfg))
+        dst_l.write_bytes(ldata)
+        os.chmod(dst_l, 0o755)
+    for alias in ("linker_asan", "linker_hwasan"):
+        ap = bin32 / alias
+        if ap.exists() or ap.is_symlink():
+            ap.unlink()
+        ap.symlink_to("linker")
+
+    # Install 32-bit Bionic runtime + bootstrap libs as real files (avoid dangling S26U 64-only apex symlinks)
+    bionic_names = ("libc.so", "libm.so", "libdl.so", "libdl_android.so")
+    for bn in bionic_names:
+        bs_src = m51_sys / "lib/bootstrap" / bn
+        rt_src = rt_files.get(f"lib/bionic/{bn}") or (bs_src if bs_src.exists() else None)
+        if rt_src is None or not rt_src.exists():
+            raise FileNotFoundError(f"Missing M51 32-bit bionic lib: {bn}")
+        shutil.copy2(rt_src, lib32 / bn)
+        if bs_src.exists():
+            shutil.copy2(bs_src, boot_lib32 / bn)
+        else:
+            shutil.copy2(rt_src, boot_lib32 / bn)
+
+    # 2. Extract 32-bit libs from M51 i18n APEX if any transitive dep (e.g. libicuuc/libicui18n) points there
+    m51_i18n_apex = m51_sys / "apex/com.android.i18n.apex"
+    if m51_i18n_apex.exists():
+        i18n_files = _extract_apex_files(
+            m51_i18n_apex,
+            apex_tmp / "i18n",
+            ["/lib/libicuuc.so", "/lib/libicui18n.so", "/lib/libandroidicu.so"],
+        )
+        for rel, fp in i18n_files.items():
+            shutil.copy2(fp, lib32 / Path(rel).name)
+
+    # 3. Resolve M51 32-bit library search helper across M51 system/lib + system_ext/lib
+    def _find_m51_sys_lib32(name: str) -> Path | None:
+        for base in (m51_sys / "lib", m51_sys / "system_ext/lib", m51_sys_dir / "system_ext/lib"):
+            cand = base / name
+            if not (cand.exists() or cand.is_symlink()):
+                continue
+            cur = cand
+            for _ in range(6):
+                if cur.is_symlink():
+                    tgt = Path(os.readlink(cur))
+                    if tgt.is_absolute():
+                        # Map /system/... or /apex/... into M51 staging/apex
+                        s_tgt = tgt.as_posix()
+                        if s_tgt.startswith("/system/"):
+                            cur = m51_sys / s_tgt[len("/system/") :]
+                        elif s_tgt.startswith("/apex/com.android.i18n/"):
+                            cur = apex_tmp / "i18n" / s_tgt[len("/apex/com.android.i18n/") :]
+                        else:
+                            cur = None
+                            break
+                    else:
+                        cur = (cur.parent / tgt).resolve()
+                else:
+                    break
+            if cur is not None and cur.exists() and cur.is_file():
+                hdr = cur.read_bytes()[:5]
+                if hdr == b"\x7fELF\x01":
+                    return cur
+        return None
+
+    # 4. Collect libs provided by vendor, odm, and VNDK v30 APEX
+    vndk_v30_apex = sys_dir / "system_ext/apex/com.android.vndk.v30.apex"
+    vndk30_libs = _list_apex_dir_files(vndk_v30_apex, apex_tmp, "/lib") if vndk_v30_apex.exists() else set()
+    vnd_libs: set[str] = set()
+    for d in (work_dir / "vendor/lib", work_dir / "odm/lib"):
+        if d.is_dir():
+            for p in d.rglob("*.so"):
+                vnd_libs.add(p.name)
+
+    # Seed BFS queue with all 32-bit ELF binaries/libs in vendor/ + odm/ + S26U LL-NDK names
+    bfs_queue: list[Path] = []
+    for root_dir in (work_dir / "vendor/bin", work_dir / "vendor/lib", work_dir / "odm/bin", work_dir / "odm/lib"):
+        if not root_dir.is_dir():
+            continue
+        for p in root_dir.rglob("*"):
+            if p.is_file() and not p.is_symlink():
+                try:
+                    if p.open("rb").read(5) == b"\x7fELF\x01":
+                        bfs_queue.append(p)
+                except OSError:
+                    pass
+
+    seed_llndk = {
+        "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libRS.so",
+        "libandroid_net.so", "libbinder_ndk.so", "libcgrouprc.so", "libft2.so", "liblog.so",
+        "libmediandk.so", "libnativewindow.so", "libselinux.so", "libsync.so",
+        "libvendorsupport.so", "libvndksupport.so", "libvulkan.so", "libz.so",
+        "libcamera2ndk.so", "libandroid.so", "libjnigraphics.so", "libz_stable.so",
+    }
+    llndk_txt = sys_dir / "etc/llndk.libraries.txt"
+    if llndk_txt.exists():
+        for ln in llndk_txt.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = ln.strip()
+            if ln.endswith(".so") and "aarch64" not in ln:
+                seed_llndk.add(ln)
+
+    copied_32: set[str] = set(bionic_names)
+    for lib_name in sorted(seed_llndk):
+        if lib_name in copied_32 or (lib32 / lib_name).exists():
+            continue
+        src_l = _find_m51_sys_lib32(lib_name)
+        if src_l is not None:
+            shutil.copy2(src_l, lib32 / lib_name)
+            copied_32.add(lib_name)
+            bfs_queue.append(lib32 / lib_name)
+
+    seen_needed: set[str] = set(bionic_names)
+    while bfs_queue:
+        elf = bfs_queue.pop()
+        for dep in _elf32_needed(elf):
+            if dep in seen_needed or dep in vnd_libs or dep in vndk30_libs:
+                continue
+            seen_needed.add(dep)
+            if (lib32 / dep).exists():
+                continue
+            src_l = _find_m51_sys_lib32(dep)
+            if src_l is not None:
+                shutil.copy2(src_l, lib32 / dep)
+                copied_32.add(dep)
+                bfs_queue.append(lib32 / dep)
+
+    # 5. Write /system/etc/ld.config32.txt for 32-bit vendor HAL namespaces
+    ld_cfg32 = """# Dedicated 32-bit linker namespace config for SM-M515F 32-bit vendor HALs
+dir.vendor = /vendor/bin/
+dir.vendor = /odm/bin/
+dir.system = /system/bin/
+
+[vendor]
+additional.namespaces = runtime,vndk,system,sphal,rs
+namespace.default.isolated = true
+namespace.default.visible = true
+namespace.default.search.paths = /vendor/lib:/odm/lib:/vendor/lib/hw:/vendor/lib/egl:/odm/lib/hw:/odm/lib/egl
+namespace.default.permitted.paths = /vendor:/odm:/data:/system/vendor:/system/lib:/apex/com.android.vndk.v30/lib
+namespace.default.links = runtime,vndk,system,sphal
+namespace.default.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
+namespace.default.link.system.shared_libs = libEGL.so:libGLESv1_CM.so:libGLESv2.so:libGLESv3.so:libRS.so:libandroid_net.so:libbinder_ndk.so:libcgrouprc.so:libft2.so:liblog.so:libmediandk.so:libnativewindow.so:libselinux.so:libsync.so:libvendorsupport.so:libvndksupport.so:libvulkan.so:libz.so
+namespace.default.link.vndk.allow_all_shared_libs = true
+namespace.default.link.sphal.allow_all_shared_libs = true
+
+namespace.runtime.isolated = true
+namespace.runtime.visible = true
+namespace.runtime.search.paths = /system/lib:/system/lib/bootstrap
+namespace.runtime.permitted.paths = /system/lib:/system/lib/bootstrap
+namespace.runtime.links = system
+namespace.runtime.link.system.shared_libs = libdl_android.so
+
+namespace.system.isolated = true
+namespace.system.visible = true
+namespace.system.search.paths = /system/lib:/system/lib/bootstrap
+namespace.system.permitted.paths = /system/lib:/system/lib/bootstrap:/vendor/lib:/vendor/lib/hw:/vendor/lib/egl
+namespace.system.links = runtime,vndk,sphal
+namespace.system.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
+namespace.system.link.vndk.allow_all_shared_libs = true
+namespace.system.link.sphal.allow_all_shared_libs = true
+
+namespace.vndk.isolated = true
+namespace.vndk.visible = true
+namespace.vndk.search.paths = /apex/com.android.vndk.v30/lib:/vendor/lib/vndk:/vendor/lib/vndk-sp
+namespace.vndk.permitted.paths = /apex/com.android.vndk.v30/lib:/vendor/lib:/odm/lib:/system/lib
+namespace.vndk.links = runtime,system,default
+namespace.vndk.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
+namespace.vndk.link.system.shared_libs = libEGL.so:libGLESv1_CM.so:libGLESv2.so:libGLESv3.so:libandroid_net.so:libbinder_ndk.so:libcgrouprc.so:libft2.so:liblog.so:libmediandk.so:libnativewindow.so:libselinux.so:libsync.so:libvendorsupport.so:libvndksupport.so:libvulkan.so:libz.so
+namespace.vndk.link.default.allow_all_shared_libs = true
+
+namespace.sphal.isolated = true
+namespace.sphal.visible = true
+namespace.sphal.search.paths = /vendor/lib:/vendor/lib/egl:/vendor/lib/hw:/odm/lib:/odm/lib/egl:/odm/lib/hw
+namespace.sphal.permitted.paths = /vendor:/odm:/system/lib
+namespace.sphal.links = runtime,vndk,system
+namespace.sphal.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
+namespace.sphal.link.vndk.allow_all_shared_libs = true
+namespace.sphal.link.system.allow_all_shared_libs = true
+
+namespace.rs.isolated = false
+namespace.rs.search.paths = /vendor/lib:/odm/lib:/system/lib
+
+[system]
+additional.namespaces = runtime,vndk
+namespace.default.isolated = false
+namespace.default.search.paths = /system/lib:/system/lib/bootstrap:/system/system_ext/lib:/product/lib:/apex/com.android.vndk.v30/lib:/vendor/lib
+namespace.default.permitted.paths = /system:/vendor:/odm:/apex:/data
+"""
+    (sys_dir / "etc/ld.config32.txt").write_text(ld_cfg32, encoding="utf-8", newline="\n")
+    shutil.rmtree(apex_tmp, ignore_errors=True)
+    print(f"  [+] Installed 32-bit linker + /system/etc/ld.config32.txt + {len(copied_32)} 32-bit M51 libs")
+
+
 def install_m51_aidl_vibrator(work_dir: Path) -> None:
     """Compile and install open-source AIDL android.hardware.vibrator IVibrator/default service."""
     print("Building M51 open-source AIDL Vibrator HAL shim...")
@@ -719,6 +1032,24 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
     if odm_prop.exists():
         _set_prop(odm_prop, "ro.frp.pst", None)
 
+    # Enforce 64-bit Zygote (S26U only has init.zygote64.rc / app_process64) and clean app ABI lists
+    _set_prop(sys_prop, "ro.zygote", "zygote64")
+    _set_prop(sys_prop, "ro.product.cpu.abilist", "arm64-v8a")
+    _set_prop(sys_prop, "ro.product.cpu.abilist32", "")
+    _set_prop(sys_prop, "ro.product.cpu.abilist64", "arm64-v8a")
+    if vnd_def_prop.exists():
+        _set_prop(vnd_def_prop, "ro.zygote", "zygote64")
+        _set_prop(vnd_def_prop, "ro.vendor.product.cpu.abilist", "arm64-v8a")
+        _set_prop(vnd_def_prop, "ro.vendor.product.cpu.abilist32", "")
+        _set_prop(vnd_def_prop, "ro.vendor.product.cpu.abilist64", "arm64-v8a")
+    _set_prop(vnd_prop, "ro.vendor.product.cpu.abilist", "arm64-v8a")
+    _set_prop(vnd_prop, "ro.vendor.product.cpu.abilist32", "")
+    _set_prop(vnd_prop, "ro.vendor.product.cpu.abilist64", "arm64-v8a")
+    if odm_prop.exists():
+        _set_prop(odm_prop, "ro.odm.product.cpu.abilist", "arm64-v8a")
+        _set_prop(odm_prop, "ro.odm.product.cpu.abilist32", "")
+        _set_prop(odm_prop, "ro.odm.product.cpu.abilist64", "arm64-v8a")
+
     # M51 Display, SkiaGL blur, Edge Lighting, Dexopt, RIL, Emulated Storage, Audio & Media
     sys_updates = {
         "ro.build.version.oneui": "90500",
@@ -1125,6 +1456,7 @@ def adapt_all(
     m51_sys_dir = Path(layout["m51"]["system"])
     stage_work_dir(layout, work_dir, move_mode=move_stage)
     install_vndk_v30(work_dir, m51_sys_dir)
+    install_m51_32bit_vendor_support(work_dir, m51_sys_dir, tmp_dir)
     install_m51_aidl_vibrator(work_dir)
     adapt_vintf(work_dir, m51_sys_dir)
     adapt_selinux(work_dir, layout["m51"])
