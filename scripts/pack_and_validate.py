@@ -480,9 +480,9 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
     return part_imgs, out_super
 
 
-def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:
-    """Run final pre-release validation checks: XMLs, DFE, boot.img, super budget, SELinux."""
-    print("=== Running Pre-Release Validation Suite ===")
+def validate_pre_pack(work_dir: Path) -> None:
+    """Validate staged work_dir contents before root ownership/0600 permissions are applied."""
+    print("=== Running Pre-Pack Workdir Validation Suite ===")
 
     # 1. XML well-formedness across modified/key configs
     xml_targets = [
@@ -563,7 +563,7 @@ def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:
                 seen_ctx.add(k)
     print("  [PASS] Zero duplicate property/service/hwservice contexts across partitions")
 
-    # 3. Vibrator shim, 32-bit linker/ld.config32, zygote64 props, ownership & boot.img ramdisk
+    # 3. Vibrator shim, 32-bit linker/ld.config32, and zygote64 props
     vib_bin = work_dir / "vendor/bin/hw/android.hardware.vibrator-service.m51"
     if not vib_bin.exists():
         raise FileNotFoundError("M51 AIDL Vibrator shim missing")
@@ -578,6 +578,13 @@ def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:
         raise RuntimeError("vendor/default.prop missing ro.zygote=zygote64 (init.zygote64_32.rc does not exist on S26U)")
     if "ro.vendor.product.cpu.abilist32=\n" not in vdef:
         raise RuntimeError("vendor/default.prop missing cleared ro.vendor.product.cpu.abilist32=")
+    print("  [PASS] 32-bit linker/ld.config32.txt, zygote64, and AIDL vibrator shim verified")
+
+
+def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:
+    """Run post-pack validation checks: ownership, boot.img header/ramdisk, super budget."""
+    print("=== Running Post-Pack Validation Suite ===")
+    vib_bin = work_dir / "vendor/bin/hw/android.hardware.vibrator-service.m51"
     init_bin = work_dir / "system/system/bin/init"
     if init_bin.exists() and os.lstat(init_bin).st_uid != 0:
         raise RuntimeError(f"Invalid init UID {os.lstat(init_bin).st_uid} (expected 0)")
@@ -764,6 +771,7 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     args.tmp_dir.mkdir(parents=True, exist_ok=True)
 
+    validate_pre_pack(args.work_dir)
     boot_img, dtbo_img = repack_boot_img(fw_bins, kernel_dir, args.out_dir, args.tmp_dir)
     part_imgs, super_img = pack_erofs_and_super(args.work_dir, args.out_dir, args.tmp_dir)
     sizes = {k: v.stat().st_size for k, v in part_imgs.items()}
