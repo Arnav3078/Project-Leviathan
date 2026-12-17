@@ -1066,6 +1066,8 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             ".field public static final FP_FEATURE_GESTURE_MODE:Z\n\n# direct methods",
             1,
         )
+    if ".field public static final FP_FEATURE_GESTURE_MODE:Z" not in txt:
+        raise RuntimeError("Failed to inject FP_FEATURE_GESTURE_MODE field in SemBiometricFeature.smali")
     txt = _sub_required(
         r"sput-boolean\s+v\d+,\s+Lcom/android/server/biometrics/SemBiometricFeature;->FP_FEATURE_SENSOR_IS_IN_DISPLAY_TYPE:Z",
         "sput-boolean v3, Lcom/android/server/biometrics/SemBiometricFeature;->FP_FEATURE_SENSOR_IS_IN_DISPLAY_TYPE:Z",
@@ -1128,6 +1130,8 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             ".field public mGestureManager:Lcom/android/server/biometrics/sensors/fingerprint/SemFpGestureManager;\n\n.field public mFpProtectiveFilmGuide:",
             1,
         )
+    if ".field public mGestureManager:" not in txt:
+        raise RuntimeError("Failed to inject mGestureManager field in SemFingerprintServiceExtImpl.smali")
     on_hal_body = (
         "    .locals 0\n\n"
         "    invoke-virtual {p0}, Lcom/android/server/biometrics/sensors/fingerprint/SemFingerprintServiceExtImpl;->initGestureManager()V\n\n"
@@ -1342,12 +1346,23 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
 
     spu = find_smali(srv_dir, "com/android/server/pm/ScanPackageUtils.smali")
     st = spu.read_text(encoding="utf-8")
+    if ".field public static sCustomPlatformSignatures:" not in st:
+        if "# static fields\n" in st:
+            st = st.replace(
+                "# static fields\n",
+                "# static fields\n.field public static sCustomPlatformSignatures:[Landroid/content/pm/Signature;\n\n",
+                1,
+            )
+        else:
+            st = _sub_required(
+                r"(\n# (?:instance fields|direct methods|virtual methods)\n)",
+                "\n# static fields\n.field public static sCustomPlatformSignatures:[Landroid/content/pm/Signature;\n\n\\1",
+                st,
+                "ScanPackageUtils static field sCustomPlatformSignatures",
+            )
+    if ".field public static sCustomPlatformSignatures:[Landroid/content/pm/Signature;" not in st:
+        raise RuntimeError("Failed to inject sCustomPlatformSignatures field in ScanPackageUtils.smali")
     if "signedWithCustomSignatures" not in st:
-        st = st.replace(
-            "# static fields\n",
-            "# static fields\n.field public static sCustomPlatformSignatures:[Landroid/content/pm/Signature;\n\n",
-            1,
-        )
         st = _sub_required(
             r"(:cond_c\s+invoke-interface \{p0, v1\}, Lcom/android/internal/pm/parsing/pkg/ParsedPackage;->setSignedWithPlatformKey\(Z\)Lcom/android/internal/pm/parsing/pkg/ParsedPackage;)",
             ":cond_c\n"
@@ -2548,11 +2563,21 @@ def patch_framework(fw_dir: Path) -> None:
     apm = find_smali(fw_dir, "android/app/ApplicationPackageManager.smali")
     apmt = apm.read_text(encoding="utf-8")
     if "FEATURES_NEXUS" not in apmt:
-        apmt = apmt.replace(
-            "# static fields\n",
-            "# static fields\n.field private static final blacklist FEATURES_NEXUS:[Ljava/lang/String;\n\n",
-            1,
-        )
+        if "# static fields\n" in apmt:
+            apmt = apmt.replace(
+                "# static fields\n",
+                "# static fields\n.field private static final blacklist FEATURES_NEXUS:[Ljava/lang/String;\n\n",
+                1,
+            )
+        else:
+            apmt = _sub_required(
+                r"(\n# (?:instance fields|direct methods|virtual methods)\n)",
+                "\n# static fields\n.field private static final blacklist FEATURES_NEXUS:[Ljava/lang/String;\n\n\\1",
+                apmt,
+                "ApplicationPackageManager static field FEATURES_NEXUS",
+            )
+        if ".field private static final blacklist FEATURES_NEXUS:[Ljava/lang/String;" not in apmt:
+            raise RuntimeError("Failed to inject FEATURES_NEXUS field in ApplicationPackageManager.smali")
         apmt = _sub_required(
             r"(\.method static constructor blacklist <clinit>\(\)V\n\s+\.locals \d+\n)",
             r'\1    const-string v0, "com.google.android.feature.GOOGLE_BUILD"\n\n'

@@ -59,13 +59,26 @@ def decode_target(
 
 
 _METHOD_SIG_RE = re.compile(r"\(([^)]*)\)(V|\[+|L[^;\s]+;|[ZBCSIFJD])")
+_INJECTED_FIELD_REF_RE = re.compile(
+    r"^[is](?:get|put)(?:-[\w/]+)?\s+\S+,\s*(L[^;\s]+;)->(sCustomPlatformSignatures|FEATURES_NEXUS|FP_FEATURE_GESTURE_MODE|mGestureManager):([^\s]+)"
+)
+_INJECTED_METH_REF_RE = re.compile(
+    r"^invoke-\w+(?:/range)?\s+\{[^}]*\},\s*(L[^;\s]+;)->([^\s(]+\([^\)]*\)[^\s]+)"
+)
 
 
 def validate_smali_dir(dec_dir: Path) -> None:
-    """Verify return opcodes and branch labels match method signatures across all smali files."""
+    """Verify return opcodes, branch labels, and injected field/method refs in smali files."""
     errors: list[str] = []
+    class_decls: dict[str, tuple[str, str]] = {}
+    injected_field_refs: list[tuple[str, str, str, str]] = []
+    injected_meth_refs: list[tuple[str, str, str]] = []
     for smali_file in dec_dir.glob("smali*/**/*.smali"):
         txt = smali_file.read_text(encoding="utf-8", errors="replace")
+        mc = re.search(r"^\.class\s+.*\s+(L[^;\s]+;)", txt, re.MULTILINE)
+        if mc:
+            ms = re.search(r"^\.super\s+(L[^;\s]+;)", txt, re.MULTILINE)
+            class_decls[mc.group(1)] = (ms.group(1) if ms else "Ljava/lang/Object;", txt)
         for part in txt.split("\n.method ")[1:]:
             end_pos = part.find("\n.end method")
             mbody = part[:end_pos] if end_pos != -1 else part
@@ -99,9 +112,44 @@ def validate_smali_dir(dec_dir: Path) -> None:
                     tok = (s.split(",")[-1] if "," in s else s.split()[-1]).strip()
                     if tok.startswith(":"):
                         used_labels.append((tok, s))
+                elif op.startswith(("sget", "sput", "iget", "iput")):
+                    mf = _INJECTED_FIELD_REF_RE.match(s)
+                    if mf:
+                        injected_field_refs.append((smali_file.name, mf.group(1), mf.group(2), mf.group(3)))
+                elif op.startswith("invoke-") and any(
+                    k in s for k in ("Lio/mesalabs/unica/", "SemFpGestureManager", "ScanPackageUtils", "compareSignaturesActual", "isUnicaAllowDowngrade", "HideAppListUtils", "canHideApp(")
+                ):
+                    mm = _INJECTED_METH_REF_RE.match(s)
+                    if mm:
+                        injected_meth_refs.append((smali_file.name, mm.group(1), mm.group(2)))
             for tok, s in used_labels:
                 if tok not in defined_labels:
                     errors.append(f"{smali_file.name}:{sig}: missing label {tok} in '{s}'")
+    for src_name, cls_desc, fname, ftype in injected_field_refs:
+        entry = class_decls.get(cls_desc)
+        if entry is None:
+            errors.append(f"{src_name}: missing target class {cls_desc} for field {fname}:{ftype}")
+        elif not re.search(rf"^\.field\s+[^\n]*\b{re.escape(fname)}:{re.escape(ftype)}(?=\s|$|=)", entry[1], re.MULTILINE):
+            errors.append(f"{src_name}: missing field declaration {cls_desc}->{fname}:{ftype}")
+    for src_name, cls_desc, msig in injected_meth_refs:
+        cur = cls_desc
+        found = False
+        ext_super = False
+        seen_cls: set[str] = set()
+        while cur and cur not in seen_cls:
+            seen_cls.add(cur)
+            if cur == "Ljava/lang/Object;":
+                break
+            entry = class_decls.get(cur)
+            if entry is None:
+                ext_super = True
+                break
+            if re.search(rf"^\.method\s+[^\n]*\s{re.escape(msig)}(?=\s|$)", entry[1], re.MULTILINE):
+                found = True
+                break
+            cur = entry[0]
+        if cls_desc in class_decls and not found and not ext_super:
+            errors.append(f"{src_name}: missing method declaration {cls_desc}->{msig}")
     if errors:
         preview = "\n  ".join(errors[:20])
         raise RuntimeError(f"Smali bytecode verification failed in {dec_dir} ({len(errors)} errors):\n  {preview}")
