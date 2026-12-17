@@ -660,6 +660,38 @@ def patch_netbpfload(system_dir: Path) -> None:
             changed = True
             print(f"  [+] netbpfload: made missing {sysctl.decode(errors='ignore').rstrip(chr(0))} non-fatal at 0x{tbz_va:x}")
 
+    # 2b. Bypass /proc/self/exe st_dev == bpf_object st_dev check (netbpfload runs from /system/bin, .o from tethering APEX)
+    dev_err_va = _find_str_vaddr(data, b"file %s is on device %llu, while we are on device %llu\x00")
+    dev_err_refs = _find_adrp_add_sites(lines, dev_err_va, "x2")
+    if len(dev_err_refs) != 1:
+        raise RuntimeError(f"netbpfload: expected 1 ref to st_dev error string, found {len(dev_err_refs)}")
+    d_idx = next(i for i, l in enumerate(lines) if re.match(rf"^\s*{dev_err_refs[0][0]:x}:", l))
+    guard_b_va = None
+    for j in range(d_idx - 1, max(d_idx - 10, -1), -1):
+        m_b = re.match(r"^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+b\s+([0-9a-f]+)", lines[j])
+        if m_b:
+            guard_b_va = int(m_b.group(1), 16)
+            break
+    if guard_b_va is None:
+        raise RuntimeError("netbpfload: could not find cxa_guard branch target before st_dev error")
+    g_idx = next(i for i, l in enumerate(lines) if re.match(rf"^\s*{guard_b_va:x}:", l))
+    dev_bne_va = None
+    for k in range(g_idx, min(g_idx + 8, len(lines) - 1)):
+        if re.search(r"\bcmp\s+x\d+,\s+x\d+\b", lines[k]):
+            m_next = re.match(r"^\s*([0-9a-f]+):\s+[0-9a-f]{8}\s+(?:b\.ne|nop)\b", lines[k + 1])
+            if m_next:
+                dev_bne_va = int(m_next.group(1), 16)
+                break
+    if dev_bne_va is None:
+        raise RuntimeError("netbpfload: could not locate st_dev cmp/b.ne check in loadBpfObject")
+    dev_bne_off = to_off(dev_bne_va)
+    if data[dev_bne_off : dev_bne_off + 4] == nop_bytes:
+        print(f"  [=] netbpfload st_dev guard at 0x{dev_bne_va:x} already nopped")
+    else:
+        data[dev_bne_off : dev_bne_off + 4] = nop_bytes
+        changed = True
+        print(f"  [+] netbpfload: bypassed st_dev APEX mismatch abort at 0x{dev_bne_va:x}")
+
     if changed:
         dst.write_bytes(data)
 
