@@ -148,24 +148,38 @@ def upload_gofile(file_path: Path, token: str | None = None, folder_id: str | No
         raise RuntimeError("No GoFile upload servers returned")
 
     last_err = None
-    for srv in servers[:4]:
+    for srv in servers[:6]:
         upload_url = f"https://{srv}.gofile.io/contents/uploadfile"
-        cmd = ["curl", "-fsSL", "--retry", "3", "-F", f"file=@{file_path}"]
+        print(f"Uploading {file_path.name} to {upload_url}...", flush=True)
+        cmd = [
+            "curl", "-fsSL",
+            "--connect-timeout", "20",
+            "--speed-limit", "524288",
+            "--speed-time", "45",
+            "--max-time", "600",
+            "--retry", "1",
+            "-F", f"file=@{file_path}",
+        ]
         if folder_id:
             cmd.extend(["-F", f"folderId={folder_id}"])
         if token:
             cmd.extend(["-H", f"Authorization: Bearer {token}"])
         cmd.append(upload_url)
         try:
-            out = subprocess.check_output(cmd, text=True)
+            out = subprocess.check_output(cmd, text=True, stderr=subprocess.PIPE)
             res = json.loads(out)
             if res.get("status") == "ok":
                 dl = res["data"]["downloadPage"]
-                print(f"Uploaded successfully to GoFile: {dl}")
+                print(f"Uploaded successfully to GoFile: {dl}", flush=True)
                 return dl
             last_err = res
+            print(f"GoFile server {srv} returned non-ok: {res}", flush=True)
+        except subprocess.CalledProcessError as exc:
+            last_err = f"{exc} | stderr={(exc.stderr or '').strip()}"
+            print(f"GoFile server {srv} failed, trying next: {last_err}", flush=True)
         except Exception as exc:
             last_err = exc
+            print(f"GoFile server {srv} error, trying next: {exc}", flush=True)
     raise RuntimeError(f"All GoFile upload servers failed: {last_err}")
 
 
