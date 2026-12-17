@@ -312,7 +312,7 @@ def install_m51_32bit_vendor_support(work_dir: Path, m51_sys_dir: Path, tmp_dir:
         i18n_files = _extract_apex_files(
             m51_i18n_apex,
             apex_tmp / "i18n",
-            ["/lib/libicuuc.so", "/lib/libicui18n.so", "/lib/libandroidicu.so"],
+            ["/lib/libicuuc.so", "/lib/libicui18n.so", "/lib/libandroidicu.so", "/lib/libicu.so"],
         )
         for rel, fp in i18n_files.items():
             shutil.copy2(fp, lib32 / Path(rel).name)
@@ -466,9 +466,8 @@ namespace.system.isolated = true
 namespace.system.visible = true
 namespace.system.search.paths = /system/lib
 namespace.system.permitted.paths = /system/lib:/vendor/lib:/vendor/lib/hw:/vendor/lib/egl
-namespace.system.links = runtime,vndk,sphal
+namespace.system.links = runtime,sphal
 namespace.system.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
-namespace.system.link.vndk.allow_all_shared_libs = true
 namespace.system.link.sphal.allow_all_shared_libs = true
 
 namespace.vndk.isolated = true
@@ -1483,7 +1482,7 @@ def trim_dexpreopt_and_nonfeature_bloat(work_dir: Path) -> None:
 
 def adapt_product_rro(work_dir: Path, tmp_dir: Path, tools_dir: Path | None) -> None:
     print("Adapting product RRO overlays for SM-M515F display/cutout/power...")
-    cert, pk8, _ = ensure_platform_keys(tmp_dir / "keys")
+    cert, pk8, _ = ensure_platform_keys(work_dir.parent / "keys")
     overlay_dir = work_dir / "product/overlay"
     if not overlay_dir.is_dir():
         return
