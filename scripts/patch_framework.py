@@ -1238,21 +1238,17 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
                 r"    check-cast v0, Ljava/util/ArrayList;\n\n"
                 r"    invoke-virtual {v0}, Ljava/util/ArrayList;->size()I\n\n"
                 r"    move-result v1\n\n"
-                r"    \2"
-                r"if-ge v3, v1, \3\n\n"
+                r"    \2:goto_gest_loop\n"
+                r"    if-ge v3, v1, \3\n\n"
                 r"    invoke-virtual {v0, v3}, Ljava/util/ArrayList;->get(I)Ljava/lang/Object;\n\n"
                 r"    move-result-object v2\n\n"
                 r"    add-int/lit8 v3, v3, 0x1\n\n"
                 r"    check-cast v2, Lcom/android/server/biometrics/sensors/fingerprint/SemFpEventListener;\n\n"
                 r"    invoke-interface {v2, p0}, Lcom/android/server/biometrics/sensors/fingerprint/SemFpEventListener;->onGestureEvent(I)V\n\n"
-                r"    goto :goto_2",
+                r"    goto :goto_gest_loop",
                 rt,
                 "SemFpAidlResponseHandler onGestureEvent loop",
             )
-            # Ensure goto target matches label \2
-            lbl_m = re.search(r"(:goto_[0-9a-f]+)\s+if-ge v3, v1,", rt)
-            if lbl_m:
-                rt = rt.replace("    goto :goto_2", f"    goto {lbl_m.group(1)}", 1)
             rl.write_text(rt, encoding="utf-8", newline="\n")
 
     # 6. SecRescueParty, FreecessController, UsbHostRestrictor (kernel 4.14), BattFeatures (eco)
@@ -1497,26 +1493,56 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
     atms.write_text(atxt, encoding="utf-8", newline="\n")
 
     # 10. Allow app downgrade (unica_allow_downgrade in PackageManagerService)
+    # Note: R8 reuses p0 in verifyReplacingVersionCode as an int flag before isDowngradePermitted;
+    # v2 reliably holds InstallPackageHelper at both check sites, so delegate via a helper taking v2.
     pms = find_smali(srv_dir, "com/android/server/pm/PackageManagerService.smali")
     ptxt = pms.read_text(encoding="utf-8")
-    if "unica_allow_downgrade" not in ptxt:
+    if "isUnicaAllowDowngrade(" not in ptxt:
         for try_tag, label in [("try_end_4", "PMS downgrade #1"), ("try_end_8", "PMS downgrade #2")]:
-            ptxt = _sub_required(
+            ptxt = replace_in_method(
+                ptxt,
+                "verifyReplacingVersionCode(Landroid/content/pm/PackageInfoLite;JI)Landroid/util/Pair;",
                 rf"(invoke-static \{{v3, v0\}}, Lcom/android/server/pm/PackageManagerServiceUtils;->isDowngradePermitted\(IZ\)Z\s+"
                 rf"move-result v0\s+:{try_tag}\s+\.catchall \{{:try_start_\d+ \.\. :{try_tag}\}} :catchall_\d+\s+"
                 rf"if-nez v0, (:cond_[0-9a-f]+))",
-                r"\1\n\n    move-object/from16 v0, p0\n\n"
-                r"    iget-object v0, v0, Lcom/android/server/pm/PackageManagerService;->mContext:Landroid/content/Context;\n\n"
-                r"    invoke-virtual {v0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;\n\n"
-                r"    move-result-object v0\n\n"
-                r'    const-string/jumbo v1, "unica_allow_downgrade"\n\n'
-                r"    const/4 v2, 0x0\n\n"
-                r"    invoke-static {v0, v1, v2}, Landroid/provider/Settings$System;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I\n\n"
+                r"\1\n\n    invoke-static {v2}, Lcom/android/server/pm/PackageManagerService;->isUnicaAllowDowngrade(Lcom/android/server/pm/InstallPackageHelper;)Z\n\n"
                 r"    move-result v0\n\n"
                 r"    if-nez v0, \2",
-                ptxt,
                 label,
             )
+        ptxt += """
+
+.method public static isUnicaAllowDowngrade(Lcom/android/server/pm/InstallPackageHelper;)Z
+    .registers 4
+
+    iget-object v0, p0, Lcom/android/server/pm/InstallPackageHelper;->mPm:Lcom/android/server/pm/PackageManagerService;
+
+    iget-object v0, v0, Lcom/android/server/pm/PackageManagerService;->mContext:Landroid/content/Context;
+
+    invoke-virtual {v0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v0
+
+    const-string/jumbo v1, "unica_allow_downgrade"
+
+    const/4 v2, 0x0
+
+    invoke-static {v0, v1, v2}, Landroid/provider/Settings$System;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v0
+
+    if-eqz v0, :cond_0
+
+    const/4 v0, 0x1
+
+    return v0
+
+    :cond_0
+    const/4 v0, 0x0
+
+    return v0
+.end method
+"""
         pms.write_text(ptxt, encoding="utf-8", newline="\n")
 
     # 11. Screen capture detection toggle (unica_ss_detection)
