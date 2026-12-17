@@ -58,6 +58,55 @@ def decode_target(
     return out_dir
 
 
+_METHOD_SIG_RE = re.compile(r"\(([^)]*)\)(V|\[+|L[^;\s]+;|[ZBCSIFJD])")
+
+
+def validate_smali_dir(dec_dir: Path) -> None:
+    """Verify return opcodes and branch labels match method signatures across all smali files."""
+    errors: list[str] = []
+    for smali_file in dec_dir.glob("smali*/**/*.smali"):
+        txt = smali_file.read_text(encoding="utf-8", errors="replace")
+        for part in txt.split("\n.method ")[1:]:
+            end_pos = part.find("\n.end method")
+            mbody = part[:end_pos] if end_pos != -1 else part
+            lines = mbody.splitlines()
+            sig = lines[0]
+            if " abstract " in f" {sig} " or " native " in f" {sig} ":
+                continue
+            m = _METHOD_SIG_RE.search(sig)
+            if not m:
+                continue
+            ret_type = m.group(2)
+            defined_labels: set[str] = set()
+            used_labels: list[tuple[str, str]] = []
+            for ln in lines[1:]:
+                s = ln.strip()
+                if not s or s.startswith("#") or s.startswith("."):
+                    continue
+                if s.startswith(":"):
+                    defined_labels.add(s.split()[0])
+                    continue
+                op = s.split(None, 1)[0]
+                if op == "return-void" and ret_type != "V":
+                    errors.append(f"{smali_file.name}:{sig}: '{s}' in {ret_type} method")
+                elif op == "return" and ret_type not in ("Z", "B", "C", "S", "I", "F"):
+                    errors.append(f"{smali_file.name}:{sig}: '{s}' in {ret_type} method")
+                elif op == "return-wide" and ret_type not in ("J", "D"):
+                    errors.append(f"{smali_file.name}:{sig}: '{s}' in {ret_type} method")
+                elif op == "return-object" and not (ret_type.startswith("L") or ret_type.startswith("[")):
+                    errors.append(f"{smali_file.name}:{sig}: '{s}' in {ret_type} method")
+                elif op.startswith(("if-", "goto")):
+                    tok = (s.split(",")[-1] if "," in s else s.split()[-1]).strip()
+                    if tok.startswith(":"):
+                        used_labels.append((tok, s))
+            for tok, s in used_labels:
+                if tok not in defined_labels:
+                    errors.append(f"{smali_file.name}:{sig}: missing label {tok} in '{s}'")
+    if errors:
+        preview = "\n  ".join(errors[:20])
+        raise RuntimeError(f"Smali bytecode verification failed in {dec_dir} ({len(errors)} errors):\n  {preview}")
+
+
 def build_target(
     dec_dir: Path,
     out_file: Path,
@@ -66,6 +115,7 @@ def build_target(
     frame_path: Path | None = None,
 ) -> Path:
     del api  # apktool 3.0.3 reads dex API from apktool.yml / original bytecode
+    validate_smali_dir(dec_dir)
     dist_file = dec_dir / "dist" / out_file.name
     if dist_file.exists():
         dist_file.unlink()
@@ -159,6 +209,31 @@ def replace_method_body(code: str, sig_substr: str, new_body: str, *, allow_miss
     m = matches[0]
     new_code = code[:m.start(2)] + new_body.strip("\n") + "\n" + code[m.start(3):]
     return new_code, True
+
+
+def replace_in_method(
+    code: str,
+    sig_substr: str,
+    pattern: str,
+    repl: str,
+    label: str,
+    *,
+    flags: int = 0,
+) -> str:
+    """Apply a regex replacement strictly within the single method matching sig_substr."""
+    mpat = re.compile(
+        rf"(^\.method [^\n]*{re.escape(sig_substr)}\n)(.*?)(^\.end method)",
+        re.DOTALL | re.MULTILINE,
+    )
+    matches = list(mpat.finditer(code))
+    if len(matches) != 1:
+        raise RuntimeError(f"[{label}] Expected 1 method matching {sig_substr!r}, got {len(matches)}")
+    m = matches[0]
+    body = m.group(2)
+    new_body, count = re.subn(pattern, repl, body, count=1, flags=flags)
+    if count != 1:
+        raise RuntimeError(f"[{label}] Expected 1 match inside {sig_substr!r}, matched {count}")
+    return code[:m.start(2)] + new_body + code[m.start(3):]
 
 
 def patch_method_return_const(code: str, sig_substr: str, const_val: str) -> str:

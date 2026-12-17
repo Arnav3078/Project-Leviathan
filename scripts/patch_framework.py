@@ -17,6 +17,7 @@ from smali_utils import (
     find_smali_glob,
     inject_smali_file,
     patch_method_return_const,
+    replace_in_method,
     replace_method_body,
 )
 
@@ -1543,7 +1544,9 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
     wms = find_smali(srv_dir, "com/android/server/wm/WindowManagerService.smali")
     wtxt = wms.read_text(encoding="utf-8")
     if "unica_ss_detection" not in wtxt:
-        wtxt = _sub_required(
+        wtxt = replace_in_method(
+            wtxt,
+            "notifyScreenshotListeners(I)Ljava/util/List;",
             r"(invoke-virtual \{p0, v0, v1, v2\}, Lcom/android/server/wm/WindowManagerService;->checkCallingPermission\$1\(Ljava/lang/String;Ljava/lang/String;Z\)Z\s+"
             r"move-result v0\s+if-eqz v0, (:cond_[0-9a-f]+))",
             r"\1\n\n    iget-object v0, p0, Lcom/android/server/wm/WindowManagerService;->mContext:Landroid/content/Context;\n\n"
@@ -1558,7 +1561,6 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             r"    move-result-object p0\n\n"
             r"    return-object p0\n\n"
             r"    :cond_ss_wms0",
-            wtxt,
             "WindowManagerService notifyScreenshotListeners",
         )
         wtxt = _sub_required(
@@ -1584,7 +1586,9 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
     ce = find_smali(srv_dir, "com/android/server/pm/ComputerEngine.smali")
     ct = ce.read_text(encoding="utf-8")
     if "shouldFilterApplicationCustom" not in ct:
-        ct = _sub_required(
+        ct = replace_in_method(
+            ct,
+            "getApplicationInfoInternal(IIJLjava/lang/String;)Landroid/content/pm/ApplicationInfo;",
             r"(invoke-static \{\}, Landroid/os/Binder;->getCallingUid\(\)I\s+move-result p2\s+"
             r"invoke-virtual \{p0, v4, p2, p5\}, Lcom/android/server/pm/ComputerEngine;->shouldForwardToOwnerSa)",
             "invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
@@ -1600,10 +1604,11 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             "    return-object p0\n\n"
             "    :cond_hma_ai\n"
             "    invoke-virtual {p0, v4, p2, p5}, Lcom/android/server/pm/ComputerEngine;->shouldForwardToOwnerSa",
-            ct,
             "ComputerEngine getApplicationInfoInternal HMA",
         )
-        ct = _sub_required(
+        ct = replace_in_method(
+            ct,
+            "getPackageInfoInternal(IILjava/lang/String;JJ)Landroid/content/pm/PackageInfo;",
             r"(invoke-static \{\}, Landroid/os/Binder;->getCallingUid\(\)I\s+move-result v4\s+"
             r"invoke-virtual \{p0, p2, v4, p3\}, Lcom/android/server/pm/ComputerEngine;->shouldForwardToOwnerSa)",
             "invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
@@ -1619,10 +1624,11 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             "    return-object p0\n\n"
             "    :cond_hma_pi\n"
             "    invoke-virtual {p0, p2, v4, p3}, Lcom/android/server/pm/ComputerEngine;->shouldForwardToOwnerSa",
-            ct,
             "ComputerEngine getPackageInfoInternal HMA",
         )
-        ct = _sub_required(
+        ct = replace_in_method(
+            ct,
+            "getInstalledApplications(IIJZ)Ljava/util/List;",
             r"(iget-object v0, v0, Landroid/content/pm/PackageInfo;->applicationInfo:Landroid/content/pm/ApplicationInfo;\s+"
             r"invoke-static \{v0\}, Ljava/util/Collections;->singletonList\(Ljava/lang/Object;\)Ljava/util/List;\s+"
             r"move-result-object v0\s+return-object v0)",
@@ -1636,20 +1642,22 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             "    invoke-virtual {v4, v2, v1, v3, v0}, Lcom/android/server/pm/ComputerEngine;->recreateApplicationList(ILandroid/content/Context;ILjava/util/List;)Ljava/util/List;\n\n"
             "    move-result-object v0\n\n"
             "    return-object v0",
-            ct,
             "ComputerEngine getInstalledApplications singleton HMA",
         )
-        ct = _sub_required(
+        ct = replace_in_method(
+            ct,
+            "getInstalledApplications(IIJZ)Ljava/util/List;",
             r"(:cond_1b\s+return-object v7)",
             ":cond_1b\n"
             "    iget-object v0, v9, Lcom/android/server/pm/ComputerEngine;->mContext:Landroid/content/Context;\n\n"
             "    invoke-virtual {v9, v8, v0, v2, v7}, Lcom/android/server/pm/ComputerEngine;->recreateApplicationList(ILandroid/content/Context;ILjava/util/List;)Ljava/util/List;\n\n"
             "    move-result-object v7\n\n"
             "    return-object v7",
-            ct,
             "ComputerEngine getInstalledApplications list HMA",
         )
-        ct = _sub_required(
+        ct = replace_in_method(
+            ct,
+            "getInstalledPackages(JI)Landroid/content/pm/PackageInfoList;",
             r"(:cond_1a\s+new-instance v0, Landroid/content/pm/PackageInfoList;\s+invoke-direct \{v0, v6\}, Landroid/content/pm/PackageInfoList;-><init>\(Ljava/util/List;\)V\s+return-object v0)",
             ":cond_1a\n"
             "    invoke-static {}, Landroid/os/Binder;->getCallingUid()I\n\n"
@@ -1662,10 +1670,11 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             "    new-instance v0, Landroid/content/pm/PackageInfoList;\n\n"
             "    invoke-direct {v0, v6}, Landroid/content/pm/PackageInfoList;-><init>(Ljava/util/List;)V\n\n"
             "    return-object v0",
-            ct,
             "ComputerEngine getInstalledPackages HMA",
         )
-        ct = _sub_required(
+        ct = replace_in_method(
+            ct,
+            "shouldFilterApplication(Lcom/android/server/pm/pkg/PackageStateInternal;ILandroid/content/ComponentName;IIZZ)Z",
             r"(:goto_1\s+)(if-eqz p1, :cond_d\s+if-eqz p6, :cond_4)",
             r"\1invoke-virtual {p0, p1, v4, p5}, Lcom/android/server/pm/ComputerEngine;->shouldFilterApplicationCustom(Lcom/android/server/pm/pkg/PackageStateInternal;II)Z\n\n"
             r"    move-result v3\n\n"
@@ -1673,7 +1682,6 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
             r"    return v0\n\n"
             r"    :cond_hma_sfa\n"
             r"    \2",
-            ct,
             "ComputerEngine shouldFilterApplication HMA",
         )
         ct += """
@@ -2562,7 +2570,9 @@ def patch_framework(fw_dir: Path) -> None:
     sg = find_smali(fw_dir, "android/provider/Settings$Global.smali")
     sgt = sg.read_text(encoding="utf-8")
     if "HideDeveloperStatusUtils" not in sgt:
-        sgt = _sub_required(
+        sgt = replace_in_method(
+            sgt,
+            "getStringForUser(Landroid/content/ContentResolver;Ljava/lang/String;I)Ljava/lang/String;",
             r"(:cond_1\s+sget-object v0, Landroid/provider/Settings\$Global;->sNameValueCache:Landroid/provider/Settings\$NameValueCache;)",
             ":cond_1\n"
             "    invoke-virtual {p0}, Landroid/content/ContentResolver;->getPackageName()Ljava/lang/String;\n\n"
@@ -2574,7 +2584,6 @@ def patch_framework(fw_dir: Path) -> None:
             "    return-object p0\n\n"
             "    :cond_hd0\n"
             "    sget-object v0, Landroid/provider/Settings$Global;->sNameValueCache:Landroid/provider/Settings$NameValueCache;",
-            sgt,
             "Settings$Global HideDeveloperStatusUtils",
         )
         sg.write_text(sgt, encoding="utf-8", newline="\n")
