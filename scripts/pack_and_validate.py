@@ -580,12 +580,19 @@ def validate_pre_pack(work_dir: Path) -> None:
         raise RuntimeError("vendor/default.prop missing cleared ro.vendor.product.cpu.abilist32=")
     print("  [PASS] 32-bit linker/ld.config32.txt, zygote64, and AIDL vibrator shim verified")
 
-    # 4. netbpfload & vold M51 compatibility checks
+    # 4. netbpfload, libnetd_updatabl_.so & vold M51 compatibility checks
     bpf_bin = work_dir / "system/system/bin/netbpfload"
     bpf_rc = work_dir / "system/system/etc/init/netbpfload.rc"
     plat_fc = work_dir / "system/system/etc/selinux/plat_file_contexts"
+    netd_bin = work_dir / "system/system/bin/netd"
+    netd_upd_so = work_dir / "system/system/lib64/libnetd_updatabl_.so"
     if not bpf_bin.exists():
         raise FileNotFoundError("Patched /system/bin/netbpfload missing")
+    if not netd_upd_so.exists() or netd_upd_so.stat().st_size == 0:
+        raise FileNotFoundError("Patched /system/lib64/libnetd_updatabl_.so missing")
+    netd_raw = netd_bin.read_bytes()
+    if b"libnetd_updatabl_.so\x00" not in netd_raw or b"libnetd_updatable.so\x00" in netd_raw:
+        raise RuntimeError("/system/bin/netd not bound to patched /system/lib64/libnetd_updatabl_.so")
     rc_txt = bpf_rc.read_text(encoding="utf-8", errors="ignore")
     if (
         not rc_txt.startswith("# 2026 ")
@@ -595,7 +602,7 @@ def validate_pre_pack(work_dir: Path) -> None:
         raise RuntimeError("system/etc/init/netbpfload.rc missing M51 bpfloader_m51 wiring or version header")
     if "/system/bin/netbpfload" not in plat_fc.read_text(encoding="utf-8", errors="ignore"):
         raise RuntimeError("plat_file_contexts missing /system/bin/netbpfload u:object_r:bpfloader_exec:s0")
-    print("  [PASS] M51 netbpfload, netbpfload.rc, and SELinux context verified")
+    print("  [PASS] M51 netbpfload, libnetd_updatabl_.so, netbpfload.rc, and SELinux context verified")
 
 
 def validate_all(work_dir: Path, boot_img: Path, sizes: dict[str, int]) -> None:

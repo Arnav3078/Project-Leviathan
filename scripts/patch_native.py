@@ -544,31 +544,36 @@ def patch_libprocessgroup_setup(system_dir: Path) -> None:
 
 
 
+def _extract_from_compressed_apex(apex_path: Path, inner_rel: str, dst: Path, mode: int = 0o755) -> None:
+    """Extract a file from a compressed APEX payload image via debugfs."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        orig_apex = td_p / "original_apex"
+        with zipfile.ZipFile(apex_path, "r") as zf:
+            orig_apex.write_bytes(zf.read("original_apex"))
+        payload_img = td_p / "apex_payload.img"
+        with zipfile.ZipFile(orig_apex, "r") as zf:
+            payload_img.write_bytes(zf.read("apex_payload.img"))
+        if dst.exists():
+            dst.unlink()
+        subprocess.run(
+            [shutil.which("debugfs") or "/usr/sbin/debugfs", "-R", f"dump {inner_rel} {dst}", str(payload_img)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+    if not dst.exists() or dst.stat().st_size == 0:
+        raise RuntimeError(f"Failed to extract {inner_rel} from {apex_path}")
+    dst.chmod(mode)
+
+
 def patch_netbpfload(system_dir: Path) -> None:
     """Extract netbpfload from tethering APEX to /system/bin/netbpfload & bypass >4.14 kernel gates."""
     apex_path = system_dir / "system/apex/com.google.android.tethering_compressed.apex"
     dst = system_dir / "system/bin/netbpfload"
     if apex_path.exists():
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory() as td:
-            td_p = Path(td)
-            orig_apex = td_p / "original_apex"
-            with zipfile.ZipFile(apex_path, "r") as zf:
-                orig_apex.write_bytes(zf.read("original_apex"))
-            payload_img = td_p / "apex_payload.img"
-            with zipfile.ZipFile(orig_apex, "r") as zf:
-                payload_img.write_bytes(zf.read("apex_payload.img"))
-            if dst.exists():
-                dst.unlink()
-            subprocess.run(
-                [shutil.which("debugfs") or "/usr/sbin/debugfs", "-R", f"dump ./bin/netbpfload {dst}", str(payload_img)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-        if not dst.exists() or dst.stat().st_size == 0:
-            raise RuntimeError(f"Failed to extract bin/netbpfload from {apex_path}")
-        dst.chmod(0o755)
+        _extract_from_compressed_apex(apex_path, "./bin/netbpfload", dst, 0o755)
     elif not dst.exists():
         raise FileNotFoundError(f"Missing both {apex_path} and {dst}")
 
@@ -779,6 +784,80 @@ def patch_vold(system_dir: Path) -> None:
         print(f"  [+] vold: bypassed /data/sec_pass keep BindMount (0x{site_va:x} -> b 0x{ret1_va:x})")
 
 
+def patch_netd_updatable(system_dir: Path) -> None:
+    """Bypass netd sockops (5.15+ BPF) gate via system copy /system/lib64/libnetd_updatabl_.so."""
+    apex_path = system_dir / "system/apex/com.google.android.tethering_compressed.apex"
+    netd_bin = system_dir / "system/bin/netd"
+    dst_so = system_dir / "system/lib64/libnetd_updatabl_.so"
+    if not netd_bin.exists():
+        raise FileNotFoundError(f"Missing netd binary: {netd_bin}")
+    if apex_path.exists():
+        _extract_from_compressed_apex(apex_path, "./lib64/libnetd_updatable.so", dst_so, 0o644)
+    elif not dst_so.exists():
+        raise FileNotFoundError(f"Missing both {apex_path} and {dst_so}")
+
+    old_lib = b"libnetd_updatable.so\x00"
+    new_lib = b"libnetd_updatabl_.so\x00"
+    assert len(old_lib) == len(new_lib)
+    for elf_p in (netd_bin, dst_so):
+        raw = elf_p.read_bytes()
+        cnt = raw.count(old_lib)
+        if cnt == 1:
+            elf_p.write_bytes(raw.replace(old_lib, new_lib, 1))
+            print(f"  [+] {elf_p.name}: bound to {new_lib[:-1].decode()}")
+        elif new_lib in raw and cnt == 0:
+            print(f"  [=] {elf_p.name}: already bound to {new_lib[:-1].decode()}")
+        else:
+            raise RuntimeError(f"{elf_p.name}: expected 1 {old_lib!r} entry, found {cnt}")
+
+    data = bytearray(dst_so.read_bytes())
+    _, to_off = _elf_vaddr_map(data)
+    lines = _objdump_lines(dst_so)
+
+    sockops_va = _find_str_vaddr(data, b"/sys/fs/bpf/netd_shared/prog_netd_sockops_prog\x00")
+    sockops_refs = _find_adrp_add_sites(lines, sockops_va, "x0")
+    if len(sockops_refs) != 1:
+        raise RuntimeError(f"libnetd_updatabl_.so: expected 1 ref to prog_netd_sockops_prog, found {len(sockops_refs)}")
+    s_idx = next(i for i, l in enumerate(lines) if re.match(rf"^\s*{sockops_refs[0][0]:x}:", l))
+
+    flag_off = None
+    for j in range(s_idx - 1, max(s_idx - 18, -1), -1):
+        m_ld = re.match(r"^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+ldrb\s+(w\d+),\s+\[x\d+,\s+#(\d+)\]", lines[j])
+        if m_ld and j + 1 < s_idx:
+            reg = re.escape(m_ld.group(1))
+            if re.search(rf"(?:\btbnz\s+{reg},\s+#0,|\bnop\b)", lines[j + 1]):
+                flag_off = int(m_ld.group(2))
+                break
+    if flag_off is None:
+        raise RuntimeError("libnetd_updatabl_.so: could not locate 26Q4 flag offset before prog_netd_sockops_prog")
+
+    nop_bytes = bytes.fromhex("1f2003d5")
+    ld_pat = re.compile(rf"^\s*[0-9a-f]+:\s+[0-9a-f]{{8}}\s+ldrb\s+(w\d+),\s+\[x\d+,\s+#{flag_off}\]")
+    sites: list[int] = []
+    for i, line in enumerate(lines[:-1]):
+        m_ld = ld_pat.match(line)
+        if not m_ld:
+            continue
+        reg = re.escape(m_ld.group(1))
+        m_br = re.match(rf"^\s*([0-9a-f]+):\s+[0-9a-f]{{8}}\s+(?:tbnz\s+{reg},\s+#0,|nop\b)", lines[i + 1])
+        if m_br:
+            sites.append(int(m_br.group(1), 16))
+    if len(sites) < 2:
+        raise RuntimeError(f"libnetd_updatabl_.so: expected >= 2 sockops guard sites for #{flag_off}, found {len(sites)}")
+
+    changed = False
+    for va in sites:
+        off = to_off(va)
+        if data[off : off + 4] == nop_bytes:
+            print(f"  [=] libnetd_updatabl_.so sockops override at 0x{va:x} already nopped")
+        else:
+            data[off : off + 4] = nop_bytes
+            changed = True
+            print(f"  [+] libnetd_updatabl_.so: bypassed unconditional sockops (#{flag_off}) at 0x{va:x}")
+    if changed:
+        dst_so.write_bytes(data)
+
+
 def patch_native(work_dir: Path) -> None:
     system_dir = work_dir / "system"
     vendor_dir = work_dir / "vendor"
@@ -792,6 +871,7 @@ def patch_native(work_dir: Path) -> None:
     patch_libstagefright(system_dir, vendor_dir)
     patch_libprocessgroup_setup(system_dir)
     patch_netbpfload(system_dir)
+    patch_netd_updatable(system_dir)
     patch_vold(system_dir)
     print("Native ELF patching complete.")
 
