@@ -225,7 +225,7 @@ jobs:
           fi
           echo "ROM_ZIP=$ROM_ZIP" >> "$GITHUB_ENV"
           ls -lh "$ROM_ZIP"
-          rm -rf "$BUILD_ROOT/tmp/pack"
+          rm -rf "$BUILD_ROOT/tmp/pack" "$BUILD_ROOT/keys"
           sudo rm -rf "$BUILD_ROOT/work"
           df -h
 

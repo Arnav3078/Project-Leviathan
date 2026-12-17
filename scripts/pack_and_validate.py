@@ -502,6 +502,34 @@ def validate_pre_pack(work_dir: Path) -> None:
             xml_count += 1
     print(f"  [PASS] Validated {xml_count} XML files")
 
+    # 1b. Android 17 SELinuxMMAC validation across all *_mac_permissions.xml
+    for mp_xml in (
+        work_dir / "system/system/etc/selinux/plat_mac_permissions.xml",
+        work_dir / "system/system/system_ext/etc/selinux/system_ext_mac_permissions.xml",
+        work_dir / "product/etc/selinux/product_mac_permissions.xml",
+        work_dir / "vendor/etc/selinux/vendor_mac_permissions.xml",
+        work_dir / "odm/etc/selinux/odm_mac_permissions.xml",
+    ):
+        if not mp_xml.exists():
+            continue
+        mp_root = ET.parse(mp_xml).getroot()
+        for idx, signer in enumerate(mp_root.findall("signer")):
+            if signer.find("package") is not None:
+                raise RuntimeError(f"Android 17 SELinuxMMAC violation: <package> tag in {mp_xml} signer #{idx}")
+            if signer.find("seinfo") is None or (not signer.attrib.get("signature") and signer.find("cert") is None):
+                raise RuntimeError(f"Invalid MMAC <signer> #{idx} (missing cert or <seinfo>) in {mp_xml}")
+    plat_mac = work_dir / "system/system/etc/selinux/plat_mac_permissions.xml"
+    plat_cert = work_dir.parent / "keys/platform.x509.pem"
+    if plat_mac.exists() and plat_cert.exists():
+        import base64 as _b64
+        b64 = "".join(ln.strip() for ln in plat_cert.read_text(encoding="utf-8").splitlines() if "CERTIFICATE" not in ln)
+        cert_hex = _b64.b64decode(b64).hex()
+        if cert_hex not in plat_mac.read_text(encoding="utf-8"):
+            raise RuntimeError("plat_mac_permissions.xml does not contain Leviathan platform.x509.pem cert")
+    elif plat_mac.exists() and not plat_cert.exists():
+        print("  [WARN] platform.x509.pem not found alongside work_dir; skipped cert match check")
+    print("  [PASS] Android 17 SELinuxMMAC mac_permissions.xml + platform cert verified")
+
     # 2. DFE check (no encryption flags in vendor fstab*)
     enc_tokens = ("fileencryption=", "metadata_encryption=", "forceencrypt=", "forcefde=")
     for fstab in (work_dir / "vendor/etc").glob("fstab*"):

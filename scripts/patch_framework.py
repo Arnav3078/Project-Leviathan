@@ -2818,7 +2818,7 @@ def main() -> int:
     args = ap.parse_args()
 
     sys_fw = args.work_dir / "system" / "system" / "framework"
-    keys_dir = args.tmp_dir / "keys"
+    keys_dir = args.work_dir.parent / "keys"
     _, _, sig_hex = ensure_platform_keys(keys_dir)
 
     targets = [

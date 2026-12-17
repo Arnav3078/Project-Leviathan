@@ -722,13 +722,50 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
             p_txt += "(typeattribute leviathan_ion_app)\n(typeattributeset leviathan_ion_app (and (appdomain) (not (isolated_app_all))))\n(allow leviathan_ion_app ion_device (chr_file (getattr open read ioctl lock map watch watch_reads)))\n"
     plat_cil.write_text(p_txt + "\n", encoding="utf-8", newline="\n")
 
-    # Add vendor file_context for our AIDL vibrator binary
+    # Add vendor file_contexts for our AIDL vibrator binary and vendor_mac_permissions.xml
     vfc = work_dir / "vendor/etc/selinux/vendor_file_contexts"
     if vfc.exists():
         vfc_txt = vfc.read_text(encoding="utf-8")
         if "android\\.hardware\\.vibrator-service\\.m51" not in vfc_txt:
             vfc_txt += "\n/(vendor|system/vendor)/bin/hw/android\\.hardware\\.vibrator-service\\.m51   u:object_r:hal_vibrator_default_exec:s0\n"
-            vfc.write_text(vfc_txt, encoding="utf-8", newline="\n")
+        if "vendor_mac_permissions\\.xml" not in vfc_txt:
+            vfc_txt += "\n/(vendor|system/vendor)/etc/selinux/vendor_mac_permissions\\.xml   u:object_r:mac_perms_file:s0\n"
+        vfc.write_text(vfc_txt, encoding="utf-8", newline="\n")
+
+    # Android 17 SELinuxMMAC sets ignore_mac_permissions_package=true and rejects any <signer> whose only
+    # child is <package>...</package>; hoist nested <seinfo> to <signer> and strip <package> tags.
+    for mp_xml in (
+        work_dir / "system/system/etc/selinux/plat_mac_permissions.xml",
+        work_dir / "system/system/system_ext/etc/selinux/system_ext_mac_permissions.xml",
+        work_dir / "product/etc/selinux/product_mac_permissions.xml",
+        work_dir / "vendor/etc/selinux/vendor_mac_permissions.xml",
+        work_dir / "odm/etc/selinux/odm_mac_permissions.xml",
+    ):
+        if not mp_xml.exists():
+            continue
+        tree = ET.parse(mp_xml)
+        root = tree.getroot()
+        changed = False
+        for signer in list(root.findall("signer")):
+            pkgs = signer.findall("package")
+            if not pkgs:
+                continue
+            changed = True
+            has_seinfo = signer.find("seinfo") is not None
+            for pkg in pkgs:
+                if not has_seinfo:
+                    nested_se = pkg.find("seinfo")
+                    if nested_se is not None and nested_se.attrib.get("value"):
+                        se_el = ET.Element("seinfo", {"value": nested_se.attrib["value"]})
+                        signer.append(se_el)
+                        has_seinfo = True
+                signer.remove(pkg)
+            if signer.find("seinfo") is None:
+                root.remove(signer)
+        if changed:
+            tree.write(mp_xml, encoding="utf-8", xml_declaration=True)
+            ET.parse(mp_xml)
+            print(f"  [+] Adapted {mp_xml.name} for Android 17 SELinuxMMAC (hoisted nested <seinfo>, removed <package>)")
 
     # Prune undefined versioned typeattributes from copied 30.0.cil mappings (looping until secilc or clean)
     for mp in mappings:

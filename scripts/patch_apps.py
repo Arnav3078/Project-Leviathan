@@ -600,13 +600,24 @@ def main() -> int:
     ap.add_argument("--tools-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    keys_dir = args.tmp_dir / "keys"
-    cert_pem, pk8, _ = ensure_platform_keys(keys_dir)
+    keys_dir = args.work_dir.parent / "keys"
+    cert_pem, pk8, sig_hex = ensure_platform_keys(keys_dir)
 
     sys_dir = args.work_dir / "system" / "system"
     ext_dir = args.work_dir / "system_ext"
     if not (ext_dir / "priv-app").exists():
         ext_dir = sys_dir / "system_ext"
+
+    plat_mac = sys_dir / "etc" / "selinux" / "plat_mac_permissions.xml"
+    if plat_mac.exists():
+        mac_txt = plat_mac.read_text(encoding="utf-8")
+        if sig_hex not in mac_txt:
+            signer_xml = f'    <signer signature="{sig_hex}">\n        <seinfo value="platform"/>\n    </signer>\n'
+            if "</policy>" not in mac_txt:
+                raise RuntimeError(f"Malformed {plat_mac}: missing </policy>")
+            mac_txt = mac_txt.replace("</policy>", f"{signer_xml}</policy>", 1)
+            plat_mac.write_text(mac_txt, encoding="utf-8", newline="\n")
+            print("  [+] Registered Leviathan platform certificate in plat_mac_permissions.xml")
 
     wallpaper_res = sys_dir / "priv-app" / "wallpaper-res" / "wallpaper-res.apk"
     fps_ratio = 60.0 / 90.0
