@@ -408,6 +408,35 @@ def install_m51_32bit_vendor_support(work_dir: Path, m51_sys_dir: Path, tmp_dir:
                 copied_32.add(dep)
                 bfs_queue.append(lib32 / dep)
 
+    # Phase 2: resolve dependencies of M51 system/lib32 binaries themselves WITHOUT skipping
+    # vndk30_libs (M51 system/lib LL-NDK like libbinder_ndk.so & libgraphicsenv.so are Android 12
+    # and require Android 12 libbinder.so/libutils.so/libc++.so in namespace.system rather than
+    # falling back to Android 11 VNDK v30 libs).
+    sys_queue: list[Path] = [
+        p for p in sorted(lib32.glob("*.so"))
+        if p.is_file() and not p.is_symlink() and p.name not in bionic_names
+    ]
+    seen_sys_needed: set[str] = set(bionic_names) | {p.name for p in sys_queue}
+    copied_sys32: set[str] = set()
+    missing_sys32: set[str] = set()
+    while sys_queue:
+        elf = sys_queue.pop()
+        for dep in _elf32_needed(elf):
+            if dep in seen_sys_needed:
+                continue
+            seen_sys_needed.add(dep)
+            if (lib32 / dep).exists():
+                continue
+            src_l = _find_m51_sys_lib32(dep)
+            if src_l is not None:
+                shutil.copy2(src_l, lib32 / dep)
+                copied_32.add(dep)
+                copied_sys32.add(dep)
+                sys_queue.append(lib32 / dep)
+            elif dep not in vnd_libs and dep not in vndk30_libs:
+                missing_sys32.add(dep)
+    print(f"  [+] Resolved {len(copied_sys32)} additional M51 32-bit system/lib deps (missing={sorted(missing_sys32)})")
+
     # 5. Write /system/etc/ld.config32.txt for 32-bit vendor HAL namespaces
     ld_cfg32 = """# Dedicated 32-bit linker namespace config for SM-M515F 32-bit vendor HALs
 dir.vendor = /vendor/bin/
@@ -428,15 +457,15 @@ namespace.default.link.sphal.allow_all_shared_libs = true
 
 namespace.runtime.isolated = true
 namespace.runtime.visible = true
-namespace.runtime.search.paths = /system/lib:/system/lib/bootstrap
-namespace.runtime.permitted.paths = /system/lib:/system/lib/bootstrap
+namespace.runtime.search.paths = /system/lib
+namespace.runtime.permitted.paths = /system/lib
 namespace.runtime.links = system
 namespace.runtime.link.system.shared_libs = libdl_android.so
 
 namespace.system.isolated = true
 namespace.system.visible = true
-namespace.system.search.paths = /system/lib:/system/lib/bootstrap
-namespace.system.permitted.paths = /system/lib:/system/lib/bootstrap:/vendor/lib:/vendor/lib/hw:/vendor/lib/egl
+namespace.system.search.paths = /system/lib
+namespace.system.permitted.paths = /system/lib:/vendor/lib:/vendor/lib/hw:/vendor/lib/egl
 namespace.system.links = runtime,vndk,sphal
 namespace.system.link.runtime.shared_libs = libc.so:libm.so:libdl.so:libdl_android.so
 namespace.system.link.vndk.allow_all_shared_libs = true
@@ -563,13 +592,20 @@ def adapt_vintf(work_dir: Path, m51_sys_dir: Path) -> None:
     txt = re.sub(r'type="device" target-level="4">', 'type="device" target-level="5">', txt)
     txt = txt.replace("1.4::IRadio", "1.5::IRadio")
 
-    # Remove HIDL configstore & HIDL vibrator blocks (AIDL shim replaces HIDL vibrator)
+    # Remove HIDL configstore & HIDL vibrator blocks (AIDL shim replaces HIDL vibrator).
+    # Negative lookahead (?:(?!</hal>).)*? ensures matching stays strictly inside a single <hal> element.
+    hal_before = len(re.findall(r"<hal\b", txt))
     txt = re.sub(
-        r'\s*<hal format="hidl">.*?<name>android\.hardware\.(?:configstore|vibrator)</name>.*?</hal>',
+        r'\s*<hal\b[^>]*>(?:(?!</hal>).)*?<name>android\.hardware\.(?:configstore|vibrator)</name>(?:(?!</hal>).)*?</hal>',
         "",
         txt,
         flags=re.DOTALL,
     )
+    hal_after = len(re.findall(r"<hal\b", txt))
+    if hal_before - hal_after > 2:
+        raise RuntimeError(f"adapt_vintf removed too many <hal> blocks ({hal_before} -> {hal_after})")
+    if hal_before >= 10 and "<name>android.hardware.audio</name>" not in txt:
+        raise RuntimeError("adapt_vintf unexpectedly dropped android.hardware.audio from vendor manifest.xml")
     if '<kernel target-level="5"' not in txt:
         txt = txt.replace("</manifest>", '    <kernel target-level="5"/>\n</manifest>')
     vm.write_text(txt, encoding="utf-8", newline="\n")

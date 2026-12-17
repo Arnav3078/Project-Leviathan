@@ -2353,10 +2353,55 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
         ast.write_text(at, encoding="utf-8", newline="\n")
 
 
+def _patch_generated_policy_metadata(fw_dir: Path) -> None:
+    """Eagerly initialize all android.app.admin.metadata.*Policies classes.
+
+    AOSP's GeneratedPolicyMetadata expects boot-image-profile-extra pre-init to trigger <clinit>
+    on *Policies classes so they call GeneratedPolicyMetadata.addPolicySupplier(...). Because we
+    patch framework.jar (bypassing S26U's prebuilt boot-framework.art), any unreferenced grouping
+    like CrossDevicePolicies (TASK_CONTINUITY_HANDOFF) would otherwise throw IllegalArgumentException
+    in DevicePolicyManagerService.<init>.
+    """
+    gpm = find_smali(fw_dir, "android/app/admin/metadata/GeneratedPolicyMetadata.smali")
+    registrars: list[str] = []
+    for p in sorted(fw_dir.glob("smali*/android/app/admin/metadata/*.smali")):
+        if p == gpm:
+            continue
+        ptxt = p.read_text(encoding="utf-8", errors="ignore")
+        if "Landroid/app/admin/metadata/GeneratedPolicyMetadata;->addPolicySupplier(" in ptxt:
+            parts = p.relative_to(fw_dir).parts[1:]  # strip smali*/
+            cls_dot = ".".join(parts)[:-len(".smali")]
+            registrars.append(cls_dot)
+
+    if "android.app.admin.metadata.CrossDevicePolicies" not in registrars:
+        raise RuntimeError(f"Expected CrossDevicePolicies supplier registrar in {fw_dir}, found: {registrars}")
+
+    txt = gpm.read_text(encoding="utf-8")
+    marker = "# Leviathan: bootstrap policy suppliers"
+    if marker in txt:
+        return
+
+    calls = "\n".join(
+        f'    const-string v0, "{cls_dot}"\n\n'
+        f"    invoke-static {{v0}}, Ljava/lang/Class;->forName(Ljava/lang/String;)Ljava/lang/Class;\n"
+        for cls_dot in sorted(set(registrars))
+    )
+    txt = _sub_required(
+        r"(\.method static constructor blacklist <clinit>\(\)V\n.*?)(\n\s*return-void\n\.end method)",
+        rf"\1\n    {marker}\n{calls}\2",
+        txt,
+        "GeneratedPolicyMetadata.<clinit> policy supplier bootstrap",
+        flags=re.DOTALL,
+    )
+    gpm.write_text(txt, encoding="utf-8", newline="\n")
+    print(f"  GeneratedPolicyMetadata: bootstrapped {len(registrars)} policy supplier classes")
+
+
 def patch_framework(fw_dir: Path) -> None:
     print("Patching framework.jar smali...")
     from smali_utils import next_smali_dir
     _install_payloads(fw_dir, "framework")
+    _patch_generated_policy_metadata(fw_dir)
     _patch_icd_attest_specs(fw_dir)
     # Prevent classes*.dex 65536 method-ID overflow when adding hooks in smali/ and smali_classes4/
     overflow_dir = next_smali_dir(fw_dir)
