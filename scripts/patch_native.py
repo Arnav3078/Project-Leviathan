@@ -199,7 +199,7 @@ def _find_plt_vaddr(path: Path, sym_name: str) -> int | None:
     relocs = subprocess.check_output(["readelf", "-rW", str(path)], text=True).splitlines()
     got_vaddr: int | None = None
     for rl in relocs:
-        if f" {sym_name} " in rl or rl.rstrip().endswith(f" {sym_name}"):
+        if f" {sym_name} " in rl or f" {sym_name}@" in rl or rl.rstrip().endswith(f" {sym_name}"):
             m = re.match(r"^\s*([0-9a-fA-F]+)\s+", rl)
             if m:
                 got_vaddr = int(m.group(1), 16)
@@ -728,6 +728,48 @@ service bpfloader_m51 /system/bin/netbpfload
     print("  [+] netbpfload.rc: wired exec_start bpfloader_m51 -> /system/bin/netbpfload")
 
 
+def patch_cameraserver(system_dir: Path) -> None:
+    """Allow ServiceListener::initialize to succeed when 4.14 binder lacks freeze notifications."""
+    target = system_dir / "system/bin/cameraserver"
+    if not target.exists():
+        raise FileNotFoundError(f"Missing cameraserver: {target}")
+    sym = "_ZN7android7IBinder28addFrozenStateChangeCallbackERKNS_2wpINS0_25FrozenStateChangeCallbackEEE"
+    plt_vaddr = _find_plt_vaddr(target, sym)
+    if plt_vaddr is None:
+        raise RuntimeError(f"Could not locate PLT entry for {sym} in cameraserver")
+
+    data = bytearray(target.read_bytes())
+    _, to_off = _elf_vaddr_map(data)
+    lines = _objdump_lines(target)
+    bl_pat = re.compile(rf"\tbl\s+{plt_vaddr:x}\b")
+
+    patched = 0
+    already = 0
+    for i, line in enumerate(lines):
+        if not bl_pat.search(line):
+            continue
+        for nxt in lines[i + 1 : i + 4]:
+            m = re.match(r"^\s*([0-9a-fA-F]+):\s+[0-9a-fA-F]+\s+mov\s+w\d+,\s+(w0|wzr)\b", nxt)
+            if not m:
+                continue
+            va = int(m.group(1), 16)
+            off = to_off(va)
+            insn = struct.unpack_from("<I", data, off)[0]
+            if m.group(2) == "wzr" and (insn & 0xFFFFFFE0) == 0x2A1F03E0:
+                already += 1
+                break
+            if m.group(2) == "w0" and (insn & 0xFFFFFFE0) == 0x2A0003E0:
+                new_insn = insn | (31 << 16)  # Rm = wzr -> status = OK (0)
+                struct.pack_into("<I", data, off, new_insn)
+                patched += 1
+                print(f"  [+] cameraserver: bypassed addFrozenStateChangeCallback error check at 0x{va:x} (0x{insn:08x} -> 0x{new_insn:08x})")
+                break
+    if not patched and not already:
+        raise RuntimeError("No addFrozenStateChangeCallback status capture found in cameraserver")
+    if patched:
+        target.write_bytes(data)
+
+
 def patch_vold(system_dir: Path) -> None:
     """Bypass DFE-incompatible /data/sec_pass (class C keep bindmount) check in vold init_user0."""
     target = system_dir / "system/bin/vold"
@@ -872,6 +914,7 @@ def patch_native(work_dir: Path) -> None:
     patch_libprocessgroup_setup(system_dir)
     patch_netbpfload(system_dir)
     patch_netd_updatable(system_dir)
+    patch_cameraserver(system_dir)
     patch_vold(system_dir)
     print("Native ELF patching complete.")
 
