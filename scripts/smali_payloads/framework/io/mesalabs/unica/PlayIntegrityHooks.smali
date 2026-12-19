@@ -18,11 +18,11 @@
 
 .field private static final blacklist PIF_DEVICE_INITIAL_SDK_INT:Ljava/lang/String; = "32"
 
-.field private static final blacklist PIF_FINGERPRINT:Ljava/lang/String; = "google/bluejay_beta/bluejay:CANARY/ZP11.261016.008/16754936:user/release-keys"
+.field private static final blacklist PIF_FINGERPRINT:Ljava/lang/String; = "google/bluejay_beta/bluejay:CANARY/ZP11.261120.006/17159518:user/release-keys"
 
-.field private static final blacklist PIF_ID:Ljava/lang/String; = "ZP11.261016.008"
+.field private static final blacklist PIF_ID:Ljava/lang/String; = "ZP11.261120.006"
 
-.field private static final blacklist PIF_INCREMENTAL:Ljava/lang/String; = "16754936"
+.field private static final blacklist PIF_INCREMENTAL:Ljava/lang/String; = "17159518"
 
 .field private static final blacklist PIF_MANUFACTURER:Ljava/lang/String; = "Google"
 
@@ -32,9 +32,9 @@
 
 .field private static final blacklist PIF_RELEASE:Ljava/lang/String; = "CANARY"
 
-.field private static final blacklist PIF_SECURITY_PATCH:Ljava/lang/String; = "2026-11-05"
+.field private static final blacklist PIF_SECURITY_PATCH:Ljava/lang/String; = "2026-12-05"
 
-.field private static final blacklist PIF_VERSION:Ljava/lang/String; = "20261104"
+.field private static final blacklist PIF_VERSION:Ljava/lang/String; = "20261205"
 
 .field private static final blacklist TAG:Ljava/lang/String; = "PlayIntegrityHooks"
 
