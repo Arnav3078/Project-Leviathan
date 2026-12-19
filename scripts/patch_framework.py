@@ -1098,9 +1098,10 @@ def _patch_face_hidl_session_wrapper(srv_dir: Path) -> None:
         lambda m: (
             m.group(1)
             + f"instance-of v0, v1, {ISW}\n\n"
-            + "    if-eqz v0, :cond_1b4\n\n"
+            + "    if-eqz v0, :cond_skip_close\n\n"
             + f"    check-cast v1, {ISW}\n\n"
-            + f"    invoke-virtual {{v1}}, {ISW}->close()V"
+            + f"    invoke-virtual {{v1}}, {ISW}->close()V\n\n"
+            + "    :cond_skip_close"
         ),
         ft,
         count=1,
