@@ -767,6 +767,15 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
             vfc_txt += "\n/(vendor|system/vendor)/etc/selinux/vendor_mac_permissions\\.xml   u:object_r:mac_perms_file:s0\n"
         vfc.write_text(vfc_txt, encoding="utf-8", newline="\n")
 
+    # Fix com.samsung.android.kgclient (oem_5959) SELinux context lookup failure in Zygote
+    plat_seapp = work_dir / "system/system/etc/selinux/plat_seapp_contexts"
+    if plat_seapp.exists():
+        sa_txt = plat_seapp.read_text(encoding="utf-8")
+        kg_rule = "user=oem_5959 seinfo=platform name=com.samsung.android.kgclient domain=platform_app type=app_data_file levelFrom=all"
+        if "name=com.samsung.android.kgclient" not in sa_txt:
+            plat_seapp.write_text(sa_txt.rstrip() + "\n" + kg_rule + "\n", encoding="utf-8", newline="\n")
+            print("  [+] Added com.samsung.android.kgclient (oem_5959) entry to plat_seapp_contexts")
+
     # Android 17 SELinuxMMAC sets ignore_mac_permissions_package=true and rejects any <signer> whose only
     # child is <package>...</package>; hoist nested <seinfo> to <signer> and strip <package> tags.
     for mp_xml in (
@@ -1125,30 +1134,44 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         _set_prop(odm_prop, "ro.odm.product.cpu.abilist32", "")
         _set_prop(odm_prop, "ro.odm.product.cpu.abilist64", "arm64-v8a")
 
-    # M51 Display, SkiaGL blur, Edge Lighting, Dexopt, RIL, Emulated Storage, Audio & Media
+    # M51 Display (420 DPI for 6.7" 1080x2400 — fixes 213dpi fallback), SkiaGL blur, Edge Lighting, Dexopt, RIL, Emulated Storage, Audio & Media
     sys_updates = {
         "ro.build.version.oneui": "90500",
         "ro.build.version.sep": "180500",
         "ro.factory.model": "SM-A715F",
         "ro.netflix.bsp_rev": "Q7250-19133-1",
+        "ro.sf.lcd_density": "420",
+        "ro.sf.init.lcd_density": "420",
         "media.extractor.sec.pcm-32bit": None,
         "ro.sf.blurs_are_expensive": None,
         "debug.renderengine.backend": None,
         "debug.egl.hw": "1",
         "debug.sf.hw": "1",
+        "debug.sf.disable_backpressure": "1",
+        "debug.hwui.use_buffer_age": "false",
+        "debug.hwui.skia_atrace_enabled": "false",
         "ro.hwui.use_vulkan": "false",
         "debug.hwui.renderer": "skiagl",
         "ro.surface_flinger.supports_background_blur": "1",
+        "ro.surface_flinger.use_content_detection_for_refresh_rate": "false",
         "persist.sys.unica.nativeblur": "true",
         "renderthread.skia.reduceopstasksplitting": "true",
-        "ro.surface_flinger.max_frame_buffer_acquired_buffers": "2",
+        "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
         "persist.sys.scrollingcache": "3",
-        "sys.sysctl.swappiness": "100",
-        "dalvik.vm.dex2oat-threads": "6",
+        "debug.performance.tuning": "1",
+        "video.accelerate.hw": "1",
+        "ro.sys.fw.bg_apps_limit": "48",
+        "sys.sysctl.swappiness": "60",
+        "dalvik.vm.dex2oat-threads": "8",
         "dalvik.vm.boot-dex2oat-threads": "8",
+        "dalvik.vm.image-dex2oat-threads": "8",
         "dalvik.vm.dex2oat-cpu-set": "0,1,2,3,4,5,6,7",
         "dalvik.vm.boot-dex2oat-cpu-set": "0,1,2,3,4,5,6,7",
         "dalvik.vm.dex2oat64.enabled": "true",
+        "dalvik.vm.heapgrowthlimit": "384m",
+        "dalvik.vm.heapsize": "512m",
+        "dalvik.vm.heapminfree": "8m",
+        "dalvik.vm.heapmaxfree": "32m",
         "media.stagefright.thumbnail.prefer_hw_codecs": "true",
     }
     for k, v in sys_updates.items():
@@ -1156,17 +1179,23 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
 
     _set_prop(prd_prop, "ro.build.version.oneui", "90500")
     _set_prop(prd_prop, "ro.build.version.sep", "180500")
+    _set_prop(prd_prop, "ro.sf.lcd_density", "420")
     _set_prop(prd_prop, "ro.frp.pst", None)
 
     vnd_updates = {
         "ro.build.version.oneui": "90500",
         "ro.build.version.sep": "180500",
+        "ro.sf.lcd_density": "420",
+        "ro.sf.init.lcd_density": "420",
+        "vendor.display.lcd_density": "420",
+        "vendor.display.enable_optimize_refresh": "0",
         "ro.crypto.dm_default_key.options_format.version": "2",
         "ro.crypto.volume.metadata.method": "dm-default-key",
         "ro.crypto.volume.options": "::v2",
         "ro.security.ese.cosname": "JCOP4.0_0050534A",
         "vendor.audio.offload.buffer.size.kb": "256",
         "debug.sf.latch_unsignaled": "1",
+        "debug.sf.disable_backpressure": "1",
         "vendor.display.disable_excl_rect_partial_fb": "1",
         "vendor.display.use_smooth_motion": "0",
         "debug.sf.enable_advanced_sf_phase_offset": "0",
@@ -1183,10 +1212,11 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "ro.hwui.use_vulkan": "false",
         "debug.hwui.renderer": "skiagl",
         "ro.surface_flinger.supports_background_blur": "1",
+        "ro.surface_flinger.use_content_detection_for_refresh_rate": "false",
         "persist.sys.unica.nativeblur": "true",
         "renderthread.skia.reduceopstasksplitting": "true",
-        "ro.surface_flinger.max_frame_buffer_acquired_buffers": "2",
-        "sys.sysctl.swappiness": "100",
+        "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
+        "sys.sysctl.swappiness": "60",
         "ro.sf.blurs_are_expensive": None,
         "debug.renderengine.backend": None,
         "media.stagefright.thumbnail.prefer_hw_codecs": "true",
@@ -1346,6 +1376,33 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
                         changed = True
         if changed:
             hyper_json.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+    # Unlock full CPU/GPU clocks, reduce kswapd0 thrash, and bump I/O readahead buffers after boot
+    perf_rc = work_dir / "system/system/etc/init/leviathan_perf.rc"
+    perf_rc.parent.mkdir(parents=True, exist_ok=True)
+    perf_rc.write_text(
+        "on property:sys.boot_completed=1\n"
+        "    # Reduce kswapd0 CPU thrash and keep filesystem metadata cached\n"
+        "    write /proc/sys/vm/swappiness 60\n"
+        "    write /proc/sys/vm/vfs_cache_pressure 50\n"
+        "    write /proc/sys/vm/dirty_ratio 20\n"
+        "    write /proc/sys/vm/dirty_background_ratio 5\n"
+        "    # Larger I/O read-ahead buffer for snappier app & One UI loading\n"
+        "    write /sys/block/sda/queue/read_ahead_kb 1024\n"
+        "    write /sys/block/mmcblk0/queue/read_ahead_kb 1024\n"
+        "    # Unlock full CPU max frequencies on SM7150 (little 0-5 @ 1.8GHz, big 6-7 @ 2.2GHz)\n"
+        "    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor schedutil\n"
+        "    write /sys/devices/system/cpu/cpu6/cpufreq/scaling_governor schedutil\n"
+        "    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 1804800\n"
+        "    write /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq 2208000\n"
+        "    # Full Adreno 618 GPU performance (no artificial freq cap, responsive boost)\n"
+        "    write /sys/class/kgsl/kgsl-3d0/devfreq/governor msm-adreno-tz\n"
+        "    write /sys/class/kgsl/kgsl-3d0/devfreq/adrenoboost 2\n"
+        "    write /sys/class/kgsl/kgsl-3d0/force_clk_on 0\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    print("  [+] Installed /system/etc/init/leviathan_perf.rc for CPU/GPU/IO/VM tuning")
 
     # Remove only crashing non-M51 SoC shims (sbauth if missing in M51 + QCC telemetry)
     if not (m51_sys_dir / "system/bin/sbauth").exists():
