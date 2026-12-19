@@ -366,6 +366,61 @@ def patch_samsung_camera(dec_dir: Path) -> None:
         new_code, _ = replace_method_body(code, f"a(I){class_type}", body)
         tf.write_text(new_code, encoding="utf-8", newline="\n")
 
+    # Guard resolution-ID lookup helper (e.g. Ltg/d;->j1(I)Z) against invalid/negative IDs
+    # when a sensor resolution is absent from S26U's cb/n2 enum.
+    res_enum_type = None
+    res_lookup_sig = None
+    for sm in dec_dir.rglob("*.smali"):
+        sc = sm.read_text(encoding="utf-8", errors="ignore")
+        if "getResolution : argument is invalid - " in sc:
+            m_cls = re.search(r"^\.class .* (L[^;]+;)", sc, re.M)
+            m_mtd = re.search(r"\.method public static (\w+)\(I\)(L[^;]+;)", sc)
+            if m_cls and m_mtd and m_mtd.group(2) == m_cls.group(1):
+                res_enum_type = m_cls.group(1)
+                res_lookup_sig = f"{res_enum_type}->{m_mtd.group(1)}(I){res_enum_type}"
+                break
+    if res_lookup_sig:
+        guarded = 0
+        for sm in dec_dir.rglob("*.smali"):
+            sc = sm.read_text(encoding="utf-8", errors="ignore")
+            if f"invoke-static {{p0}}, {res_lookup_sig}" not in sc:
+                continue
+            for m in re.finditer(r"(\.method public static (\w+)\(I\)Z.*?\.end method)", sc, re.S):
+                blk = m.group(1)
+                if f"invoke-static {{p0}}, {res_lookup_sig}" in blk:
+                    m2 = re.search(rf"invoke-static \{{p0\}}, (L[^;]+;->\w+\({re.escape(res_enum_type)}\)Z)", blk)
+                    if m2:
+                        next_call = m2.group(1)
+                        body = (
+                            "    .registers 2\n\n"
+                            "    if-gez p0, :cond_check\n\n"
+                            "    const/4 v0, 0x0\n\n"
+                            "    return v0\n\n"
+                            "    :cond_check\n"
+                            "    :try_start_0\n"
+                            f"    invoke-static {{p0}}, {res_lookup_sig}\n\n"
+                            "    move-result-object v0\n\n"
+                            f"    invoke-static {{v0}}, {next_call}\n\n"
+                            "    move-result v0\n"
+                            "    :try_end_0\n"
+                            "    .catch Ljava/lang/IllegalArgumentException; {:try_start_0 .. :try_end_0} :catch_0\n\n"
+                            "    return v0\n\n"
+                            "    :catch_0\n"
+                            "    const/4 v0, 0x0\n\n"
+                            "    return v0"
+                        )
+                        new_sc, _ = replace_method_body(sc, f"{m.group(2)}(I)Z", body)
+                        sm.write_text(new_sc, encoding="utf-8", newline="\n")
+                        print(f"  [+] Guarded {sm.name}:{m.group(2)}(I)Z against invalid resolution ID")
+                        guarded += 1
+                        break
+            if guarded:
+                break
+        if not guarded:
+            print("  [!] Note: resolution guard caller not matched; camera-feature.xml fixes still apply")
+    else:
+        print("  [!] Note: resolution enum lookup not matched; camera-feature.xml fixes still apply")
+
     _patch_encoder_color_format(
         dec_dir,
         "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",

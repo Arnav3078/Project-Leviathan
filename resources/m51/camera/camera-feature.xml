@@ -19,15 +19,15 @@
     <local name="SHOOTING_MODE_QR" back="QR" enable="true" more="false" order="100" preview-size="2400x1080"/>
 
     <!-- Capture resolution - BACK -->
-    <local name="BACK_CAMERA_PICTURE_DEFAULT_RESOLUTION" value="4624x3468" />
-    <local name="BACK_CAMERA_RESOLUTION_4BY3_LARGE" value="4624x3468" />
-    <local name="BACK_CAMERA_RESOLUTION_16BY9_LARGE" value="4624x2604" />
+    <local name="BACK_CAMERA_PICTURE_DEFAULT_RESOLUTION" value="4000x3000" />
+    <local name="BACK_CAMERA_RESOLUTION_4BY3_LARGE" value="4000x3000" />
+    <local name="BACK_CAMERA_RESOLUTION_16BY9_LARGE" value="4000x2252" />
     <local name="BACK_CAMERA_RESOLUTION_1BY1_LARGE" value="3472x3472" />
-    <local name="BACK_CAMERA_RESOLUTION_FULL_RATIO" value="4624x2084" />
+    <local name="BACK_CAMERA_RESOLUTION_FULL_RATIO" value="4000x1800" />
 
 	<!-- Back camera high resolution -->
-    <local name="BACK_CAMERA_RESOLUTION_HIGH_RESOLUTION_FULL_RATIO" value="4624x2084"/>
-    <local name="BACK_CAMERA_RESOLUTION_HIGH_RESOLUTION_16BY9" value="4624x2604"/>
+    <local name="BACK_CAMERA_RESOLUTION_HIGH_RESOLUTION_FULL_RATIO" value="4000x1800"/>
+    <local name="BACK_CAMERA_RESOLUTION_HIGH_RESOLUTION_16BY9" value="4000x2252"/>
     <local name="BACK_CAMERA_RESOLUTION_SUPER_RESOLUTION" value="9248x6936"/>
     <local name="BACK_CAMERA_RESOLUTION_HIGH_RESOLUTION_1BY1" value="3472x3472"/>
 
@@ -41,7 +41,7 @@
     <local name="BACK_MACRO_CAMERA_RESOLUTION_4BY3" value="2576x1932" />
     <local name="BACK_MACRO_CAMERA_RESOLUTION_16BY9" value="2560x1440" />
     <local name="BACK_MACRO_CAMERA_RESOLUTION_1BY1" value="1920x1920" />
-    <local name="BACK_MACRO_CAMERA_RESOLUTION_FULL_RATIO" value="2576x1160" />
+    <local name="BACK_MACRO_CAMERA_RESOLUTION_FULL_RATIO" value="2560x1080" />
 
     <!-- Capture resolution - FRONT -->
     <local name="FRONT_CAMERA_PICTURE_DEFAULT_RESOLUTION" value="4000x3000" />
@@ -54,12 +54,12 @@
     <local name="FRONT_CAMERA_SENSOR_CROP_RESOLUTION_4BY3_LARGE" value="3264x2448"/>
     <local name="FRONT_CAMERA_SENSOR_CROP_RESOLUTION_16BY9_LARGE" value="3264x1836"/>
     <local name="FRONT_CAMERA_SENSOR_CROP_RESOLUTION_1BY1_LARGE" value="2448x2448"/>
-    <local name="FRONT_CAMERA_SENSOR_CROP_RESOLUTION_FULL_RATIO" value="3264x1472"/>
+    <local name="FRONT_CAMERA_SENSOR_CROP_RESOLUTION_FULL_RATIO" value="3264x1592"/>
 
     <!-- Front camera high resolution -->
     <local name="FRONT_CAMERA_RESOLUTION_HIGH_RESOLUTION_FULL_RATIO" value="4000x1800"/>
     <local name="FRONT_CAMERA_RESOLUTION_HIGH_RESOLUTION_16BY9" value="4000x2252"/>
-    <local name="FRONT_CAMERA_RESOLUTION_SUPER_RESOLUTION" value="6528x4896"/>
+    <local name="FRONT_CAMERA_RESOLUTION_SUPER_RESOLUTION" value="4000x3000"/>
     <local name="FRONT_CAMERA_RESOLUTION_HIGH_RESOLUTION_1BY1" value="2992x2992"/>
 
     <!-- Recording resolution - BACK -->

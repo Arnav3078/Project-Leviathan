@@ -587,9 +587,8 @@ def adapt_vintf(work_dir: Path, m51_sys_dir: Path) -> None:
     vm = work_dir / "vendor/etc/vintf/manifest.xml"
     txt = vm.read_text(encoding="utf-8")
 
-    # FCM 4 -> 5, IRadio 1.4 -> 1.5
+    # FCM 4 -> 5 (keep M51 stock 1.4::IRadio — stock rild does not implement 1.5)
     txt = re.sub(r'type="device" target-level="4">', 'type="device" target-level="5">', txt)
-    txt = txt.replace("1.4::IRadio", "1.5::IRadio")
 
     # Remove HIDL configstore & HIDL vibrator blocks (AIDL shim replaces HIDL vibrator).
     # Negative lookahead (?:(?!</hal>).)*? ensures matching stays strictly inside a single <hal> element.
@@ -1148,6 +1147,7 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "debug.egl.hw": "1",
         "debug.sf.hw": "1",
         "debug.sf.disable_backpressure": "1",
+        "dalvik.vm.dexopt.thermal-cutoff": "0",
         "debug.hwui.use_buffer_age": "false",
         "debug.hwui.skia_atrace_enabled": "false",
         "ro.hwui.use_vulkan": "false",
@@ -1398,7 +1398,9 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    # Full Adreno 618 GPU performance (no artificial freq cap, responsive boost)\n"
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/governor msm-adreno-tz\n"
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/adrenoboost 2\n"
-        "    write /sys/class/kgsl/kgsl-3d0/force_clk_on 0\n",
+        "    write /sys/class/kgsl/kgsl-3d0/force_clk_on 0\n"
+        "    # Stop userspace thermal-engine throttling (kernel critical shutdown stays active)\n"
+        "    stop thermal-engine\n",
         encoding="utf-8",
         newline="\n",
     )
