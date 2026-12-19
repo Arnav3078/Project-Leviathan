@@ -12,25 +12,25 @@
 
 .field private static final blacklist PACKAGE_GMS:Ljava/lang/String; = "com.google.android.gms"
 
-.field private static final blacklist PIF_BRAND:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_BRAND:Ljava/lang/String; = "google"
 
-.field private static final blacklist PIF_DEVICE:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_DEVICE:Ljava/lang/String; = "bluejay"
 
-.field private static final blacklist PIF_DEVICE_INITIAL_SDK_INT:Ljava/lang/String; = "33"
+.field private static final blacklist PIF_DEVICE_INITIAL_SDK_INT:Ljava/lang/String; = "32"
 
-.field private static final blacklist PIF_FINGERPRINT:Ljava/lang/String; = "google/felix_beta/felix:CANARY/ZP11.261016.008/16754936:user/release-keys"
+.field private static final blacklist PIF_FINGERPRINT:Ljava/lang/String; = "google/bluejay_beta/bluejay:CANARY/ZP11.261016.008/16754936:user/release-keys"
 
-.field private static final blacklist PIF_ID:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_ID:Ljava/lang/String; = "ZP11.261016.008"
 
-.field private static final blacklist PIF_INCREMENTAL:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_INCREMENTAL:Ljava/lang/String; = "16754936"
 
-.field private static final blacklist PIF_MANUFACTURER:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_MANUFACTURER:Ljava/lang/String; = "Google"
 
-.field private static final blacklist PIF_MODEL:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_MODEL:Ljava/lang/String; = "Pixel 6a"
 
-.field private static final blacklist PIF_PRODUCT:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_PRODUCT:Ljava/lang/String; = "bluejay_beta"
 
-.field private static final blacklist PIF_RELEASE:Ljava/lang/String; = "null"
+.field private static final blacklist PIF_RELEASE:Ljava/lang/String; = "CANARY"
 
 .field private static final blacklist PIF_SECURITY_PATCH:Ljava/lang/String; = "2026-11-05"
 

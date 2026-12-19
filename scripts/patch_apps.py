@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -165,6 +166,52 @@ def patch_sec_settings(dec_dir: Path) -> None:
     )
     st = st.replace('"1,60,120"', '"60"').replace('"60,120"', '"60"')
     sdu.write_text(st, encoding="utf-8", newline="\n")
+
+    # Add Project Leviathan banner at the top of About phone -> Software information
+    banner_src = Path(__file__).resolve().parent.parent / "resources" / "m51" / "settings" / "leviathan_banner.jpg"
+    sw_xml = dec_dir / "res" / "xml" / "sec_software_info_settings.xml"
+    if banner_src.exists() and sw_xml.exists():
+        drawable_dst = dec_dir / "res" / "drawable-nodpi" / "leviathan_banner.jpg"
+        drawable_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(banner_src, drawable_dst)
+
+        layout_dst = dec_dir / "res" / "layout" / "leviathan_about_banner.xml"
+        layout_dst.parent.mkdir(parents=True, exist_ok=True)
+        layout_dst.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"\n'
+            '    android:layout_width="match_parent"\n'
+            '    android:layout_height="wrap_content"\n'
+            '    android:paddingTop="8.0dp"\n'
+            '    android:paddingBottom="8.0dp">\n'
+            '    <androidx.appcompat.widget.AppCompatImageView\n'
+            '        android:layout_width="match_parent"\n'
+            '        android:layout_height="wrap_content"\n'
+            '        android:adjustViewBounds="true"\n'
+            '        android:scaleType="fitCenter"\n'
+            '        android:src="@drawable/leviathan_banner" />\n'
+            '</FrameLayout>\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        ET.parse(layout_dst)
+
+        xt = sw_xml.read_text(encoding="utf-8")
+        if 'android:key="leviathan_about_banner"' not in xt:
+            banner_pref = (
+                '\n    <com.android.settingslib.widget.LayoutPreference '
+                'android:layout="@layout/leviathan_about_banner" '
+                'android:selectable="false" '
+                'android:key="leviathan_about_banner" />'
+            )
+            xt, n_ins = re.subn(r"(<PreferenceScreen\b[^>]*>)", r"\1" + banner_pref, xt, count=1)
+            if n_ins != 1:
+                raise RuntimeError("Opening <PreferenceScreen> tag not found in sec_software_info_settings.xml")
+            sw_xml.write_text(xt, encoding="utf-8", newline="\n")
+        ET.parse(sw_xml)
+        print("  [+] Added Project Leviathan banner to sec_software_info_settings.xml")
+    else:
+        raise RuntimeError(f"Missing banner or sec_software_info_settings.xml (banner={banner_src.exists()}, xml={sw_xml.exists()})")
 
 
 def patch_settings_provider(dec_dir: Path) -> None:
@@ -729,7 +776,13 @@ def main() -> int:
         if not apk_path.exists():
             raise FileNotFoundError(f"Missing target APK: {apk_path}")
         dec = args.tmp_dir / "dec_apps" / name
-        decode_target(apk_path, dec, tools_dir=args.tools_dir, no_res=True)
+        use_no_res = name != "SecSettings.apk"
+        if not use_no_res:
+            fw_res = sys_dir / "framework" / "framework-res.apk"
+            if fw_res.exists():
+                jar = (args.tools_dir / "apktool.jar") if (args.tools_dir and (args.tools_dir / "apktool.jar").exists()) else Path("apktool.jar")
+                subprocess.run(["java", "-Xmx2g", "-jar", str(jar), "if", str(fw_res)], check=True)
+        decode_target(apk_path, dec, tools_dir=args.tools_dir, no_res=use_no_res)
         smali_fn(dec)
         build_target(dec, apk_path, tools_dir=args.tools_dir, api=36)
         if post_zip_fn is not None:

@@ -1155,6 +1155,7 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "ro.surface_flinger.supports_background_blur": "1",
         "ro.surface_flinger.use_content_detection_for_refresh_rate": "false",
         "persist.sys.unica.nativeblur": "true",
+        "persist.sys.unica.pif": "true",
         "renderthread.skia.reduceopstasksplitting": "true",
         "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
         "persist.sys.scrollingcache": "3",
