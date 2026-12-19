@@ -28,18 +28,45 @@ Any form of contribution, suggestions, bug report or feature request for the pro
 ### Core features:
 - Based on Galaxy S26 Ultra (`SM-S948B`) One UI 9.5 Beta 2 EUX (Android 17)
 - Built strictly from S26 Ultra + M51 stock firmwares and LostPrime KSU kernel
+- EROFS powered dynamic partitions
 - Always decrypted (DFE) out of the box
 - Stock Samsung Settings and Software Update kept intact
-- EROFS powered dynamic partitions
-- Galaxy S26 Ultra wallpapers and sounds included
-- Galaxy AI features kept enabled
-  - Now Brief / Personal Data Engine
-  - Search Intelligence
+- Galaxy S26 Ultra live wallpapers, frames, and sounds included
+- Galaxy AI support
+  - Audio eraser
+  - Browsing assist
+  - Call assist
+  - Drawing assist
+  - Interpreter
+  - Note assist
+  - Now brief / Personal Data Engine
+  - Photo assist
+  - Search Intelligence / Semantic search
+  - Transcript assist
+  - Writing assist
   - Bixby and Bixby Wakeup
-  - Photo and Gallery AI features
+- High end animations
 - Native/live blur support
-- Side-mounted fingerprint and side-key swipe gesture support
-- Performance and display tuning for SM7150 (420 DPI, triple buffering, full CPU/GPU clocks)
+- AOD clock transition support
+- Adaptive color tone support
+- Extra brightness support
+- Picture remaster support
+- Object, shadow and reflection eraser support
+- Image clipper support
+- Multi user support
+- Samsung DeX support*
+- Camera privacy toggle support
+- Dual Messenger support
+- Custom FlipFont fonts support
+- Outdoor mode support
+- Auto PIN confirm with 4 digits
+- Side-mounted fingerprint support
+- Side-key swipe gesture support
+- Secure Folder and Knox Matrix support
+- Extra CSC features enabled (Call recording, Hiya, Network speed in status bar)
+- SM7150 tuning (420 DPI scaling, triple buffering, full CPU/GPU clocks, thermal throttling removed, dexopt thermal cutoff disabled)
+
+\* DeX via HDMI not available for devices without USB-C DP support
 
 # Licensing
 This project is licensed under the terms of the [GNU General Public License v3.0](LICENSE). External dependencies might be distributed under a different license, such as:
