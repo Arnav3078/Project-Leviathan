@@ -957,10 +957,166 @@ def _patch_icd_attest_specs(dec_dir: Path) -> None:
         p.write_text(txt, encoding="utf-8", newline="\n")
 
 
+
+def _patch_face_hidl_session_wrapper(srv_dir: Path) -> None:
+    """Guard Samsung AIDL ISessionWrapper casts against HidlToAidlSessionAdapter.
+
+    On M51's HIDL face HAL, AidlSession.mSession is HidlToAidlSessionAdapter, not
+    Samsung's AIDL ISessionWrapper. Unchecked casts crash system_server (soft reboot)
+    when opening Face Unlock in Settings.
+    """
+    ISW = "Lcom/android/server/biometrics/sensors/face/aidl/ISessionWrapper;"
+    AIDL_S = "Lcom/android/server/biometrics/sensors/face/aidl/AidlSession;"
+    patched = 0
+
+    def _guard_getter(rel: str, sig: str) -> None:
+        nonlocal patched
+        p = find_smali(srv_dir, rel)
+        code = p.read_text(encoding="utf-8")
+        new_body = (
+            "    .registers 2\n\n"
+            "    iget-object p0, p0, Lcom/android/server/biometrics/sensors/HalClientMonitor;->mLazyDaemon:Ljava/util/function/Supplier;\n\n"
+            "    invoke-interface {p0}, Ljava/util/function/Supplier;->get()Ljava/lang/Object;\n\n"
+            "    move-result-object p0\n\n"
+            f"    check-cast p0, {AIDL_S}\n\n"
+            "    if-eqz p0, :cond_null\n\n"
+            f"    iget-object p0, p0, {AIDL_S}->mSession:Landroid/hardware/biometrics/face/ISession;\n\n"
+            f"    instance-of v0, p0, {ISW}\n\n"
+            "    if-eqz v0, :cond_null\n\n"
+            f"    check-cast p0, {ISW}\n\n"
+            "    return-object p0\n\n"
+            "    :cond_null\n"
+            "    const/4 p0, 0x0\n\n"
+            "    return-object p0"
+        )
+        m = re.search(rf"(\.method [^\n]*{re.escape(sig)}.*?\.end method)", code, re.S)
+        if not m:
+            raise RuntimeError(f"Face getter {sig} not found in {rel}")
+        header = m.group(1).splitlines()[0]
+        code = code[:m.start()] + f"{header}\n{new_body}\n.end method" + code[m.end():]
+        p.write_text(code, encoding="utf-8", newline="\n")
+        patched += 1
+
+    _guard_getter("com/android/server/biometrics/sensors/face/aidl/SemFaceEnrollClient.smali", "getISessionWrapper()Lcom/android/server/biometrics/sensors/face/aidl/ISessionWrapper;")
+    _guard_getter("com/android/server/biometrics/sensors/face/aidl/SemFaceAuthenticationClient.smali", "getISessionWrapper$1()Lcom/android/server/biometrics/sensors/face/aidl/ISessionWrapper;")
+
+    # SemFaceEnrollClient.doEnroll: guard mISehSession and mIsTestHal accesses
+    ec = find_smali(srv_dir, "com/android/server/biometrics/sensors/face/aidl/SemFaceEnrollClient.smali")
+    et = ec.read_text(encoding="utf-8")
+    pat_seh = re.compile(
+        rf"(iget-object v3, v2, {re.escape(AIDL_S)}->mSession:Landroid/hardware/biometrics/face/ISession;\s+)"
+        rf"check-cast v3, {re.escape(ISW)}\s+"
+        rf"iget-object v3, v3, {re.escape(ISW)}->mISehSession:Lvendor/samsung/hardware/biometrics/face/ISehSession;",
+    )
+    et, n_seh = pat_seh.subn(
+        lambda m: (
+            m.group(1)
+            + f"instance-of v5, v3, {ISW}\n\n"
+            + "    if-eqz v5, :cond_no_seh\n\n"
+            + f"    check-cast v3, {ISW}\n\n"
+            + f"    iget-object v3, v3, {ISW}->mISehSession:Lvendor/samsung/hardware/biometrics/face/ISehSession;\n\n"
+            + "    goto :goto_seh_done\n\n"
+            + "    :cond_no_seh\n"
+            + "    const/4 v3, 0x0\n\n"
+            + "    :goto_seh_done"
+        ),
+        et,
+        count=1,
+    )
+    if n_seh != 1:
+        raise RuntimeError(f"SemFaceEnrollClient.doEnroll mISehSession cast not matched (n={n_seh})")
+
+    pat_test = re.compile(
+        rf"(iget-object v1, v2, {re.escape(AIDL_S)}->mSession:Landroid/hardware/biometrics/face/ISession;\s+)"
+        rf"check-cast v1, {re.escape(ISW)}\s+"
+        rf"iget-boolean v1, v1, {re.escape(ISW)}->mIsTestHal:Z",
+    )
+    et, n_test = pat_test.subn(
+        lambda m: (
+            m.group(1)
+            + f"instance-of v3, v1, {ISW}\n\n"
+            + "    if-eqz v3, :cond_not_testhal\n\n"
+            + f"    check-cast v1, {ISW}\n\n"
+            + f"    iget-boolean v1, v1, {ISW}->mIsTestHal:Z\n\n"
+            + "    goto :goto_testhal_done\n\n"
+            + "    :cond_not_testhal\n"
+            + "    const/4 v1, 0x0\n\n"
+            + "    :goto_testhal_done"
+        ),
+        et,
+        count=1,
+    )
+    if n_test != 1:
+        raise RuntimeError(f"SemFaceEnrollClient.doEnroll mIsTestHal cast not matched (n={n_test})")
+    ec.write_text(et, encoding="utf-8", newline="\n")
+    patched += 2
+
+    # SemFaceTALoadClient / SemFaceTAUnloadClient: skip loadTA/unloadTA if not ISessionWrapper
+    for rel, mtd in (
+        ("com/android/server/biometrics/sensors/face/aidl/SemFaceTALoadClient.smali", "loadTA()I"),
+        ("com/android/server/biometrics/sensors/face/aidl/SemFaceTAUnloadClient.smali", "unloadTA()I"),
+    ):
+        tp = find_smali(srv_dir, rel)
+        tt = tp.read_text(encoding="utf-8")
+        pat_ta = re.compile(
+            rf"(iget-object v0, v0, {re.escape(AIDL_S)}->mSession:Landroid/hardware/biometrics/face/ISession;\s+)"
+            rf"check-cast v0, {re.escape(ISW)}\s+"
+            rf"invoke-virtual \{{v0\}}, {re.escape(ISW)}->{re.escape(mtd)}\s+"
+            rf"move-result v0\s+if-nez v0, (:cond_\w+)",
+        )
+        tt, n_ta = pat_ta.subn(
+            lambda m: (
+                m.group(1)
+                + f"instance-of v1, v0, {ISW}\n\n"
+                + "    if-nez v1, :cond_ta_check\n\n"
+                + "    const/4 v1, 0x0\n\n"
+                + "    goto " + m.group(2) + "\n\n"
+                + "    :cond_ta_check\n"
+                + "    const/4 v1, 0x0\n\n"
+                + f"    check-cast v0, {ISW}\n\n"
+                + f"    invoke-virtual {{v0}}, {ISW}->{mtd}\n\n"
+                + "    move-result v0\n\n"
+                + "    if-nez v0, " + m.group(2)
+            ),
+            tt,
+            count=1,
+        )
+        if n_ta != 1:
+            raise RuntimeError(f"{rel} TA cast not matched")
+        tp.write_text(tt, encoding="utf-8", newline="\n")
+        patched += 1
+
+    # FaceProvider$$ExternalSyntheticLambda6: guard close() cast
+    fp = find_smali(srv_dir, "com/android/server/biometrics/sensors/face/aidl/FaceProvider$$ExternalSyntheticLambda6.smali")
+    ft = fp.read_text(encoding="utf-8")
+    pat_cl = re.compile(
+        rf"(iget-object v1, v1, {re.escape(AIDL_S)}->mSession:Landroid/hardware/biometrics/face/ISession;\s+)"
+        rf"check-cast v1, {re.escape(ISW)}\s+"
+        rf"invoke-virtual \{{v1\}}, {re.escape(ISW)}->close\(\)V",
+    )
+    ft, n_cl = pat_cl.subn(
+        lambda m: (
+            m.group(1)
+            + f"instance-of v0, v1, {ISW}\n\n"
+            + "    if-eqz v0, :cond_1b4\n\n"
+            + f"    check-cast v1, {ISW}\n\n"
+            + f"    invoke-virtual {{v1}}, {ISW}->close()V"
+        ),
+        ft,
+        count=1,
+    )
+    if n_cl != 1:
+        raise RuntimeError(f"FaceProvider lambda6 close() cast not matched (n={n_cl})")
+    fp.write_text(ft, encoding="utf-8", newline="\n")
+    patched += 1
+    print(f"  [+] Guarded {patched} Face AIDL ISessionWrapper cast sites for HIDL compatibility")
+
+
 def patch_services(srv_dir: Path, sig_hex: str) -> None:
     print("Patching services.jar smali...")
     _install_payloads(srv_dir, "services")
     _patch_icd_attest_specs(srv_dir)
+    _patch_face_hidl_session_wrapper(srv_dir)
 
     # 1. unlockCeStorage GateKeeperHAT bypass (first_api_level=29 kernel 4.14 compatibility)
     lss = find_smali(srv_dir, "com/android/server/locksettings/LockSettingsService.smali")

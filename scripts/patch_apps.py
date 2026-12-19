@@ -493,6 +493,31 @@ def patch_sprite_wallpaper(dec_dir: Path, fps_scale: float = 60.0 / 90.0) -> Non
     txt, _ = replace_method_body(txt, "static constructor <clinit>()V", clinit_body)
     c_sm.write_text(txt, encoding="utf-8", newline="\n")
 
+    # Raise InfinityWallpaper seekTo timeout (200ms -> 2000ms) and retry threshold (1 -> 3)
+    # so software c2.android.avc.decoder completes frame 0 instead of looping black forever.
+    inf_sm = find_smali(dec_dir, "com/samsung/android/wallpaper/live/infinity/InfinityWallpaper$InfinityWallpaperEngine.smali")
+    itxt = inf_sm.read_text(encoding="utf-8")
+    itxt = itxt.replace(
+        ".field private static final SEEK_TIMEOUT_MS:J = 0xc8L",
+        ".field private static final SEEK_TIMEOUT_MS:J = 0x7d0L",
+    )
+    itxt, n_wait = re.subn(r"const-wide/16 (v\d+), 0xc8\b", r"const-wide/16 \1, 0x7d0", itxt)
+    if n_wait == 0:
+        raise RuntimeError("InfinityWallpaper 200ms seek timeout constant not found")
+    def _bump_timeout_count(blk: str) -> str:
+        blk2, n = re.subn(
+            r"(iget v2, p0, [^\n]+->mSeekTimeoutCount:I\s+)if-lt v2, v0, (:cond_\w+)",
+            r"\1const/4 v3, 0x3\n\n    if-lt v2, v3, \2",
+            blk,
+            count=1,
+        )
+        if n == 0:
+            raise RuntimeError("handleSeekTimeout threshold not matched")
+        return blk2
+    itxt = _patch_in_method(itxt, "handleSeekTimeout()V", _bump_timeout_count, "InfinityWallpaper.handleSeekTimeout")
+    inf_sm.write_text(itxt, encoding="utf-8", newline="\n")
+    print(f"  [+] Patched InfinityWallpaper seek timeout: 200ms -> 2000ms (sites={n_wait}), reset threshold 1 -> 3")
+
 
 def _probe_fps(video_path: Path) -> float:
     out = subprocess.check_output(
