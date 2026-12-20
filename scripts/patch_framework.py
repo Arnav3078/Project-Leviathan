@@ -2554,6 +2554,195 @@ def _patch_generated_policy_metadata(fw_dir: Path) -> None:
     print(f"  GeneratedPolicyMetadata: bootstrapped {len(registrars)} policy supplier classes")
 
 
+
+    _patch_software_privacy_display(srv_dir)
+
+def _patch_software_privacy_display(srv_dir: Path) -> None:
+    """Emulate Privacy Display & Maximum Privacy Protection in software on M51.
+
+    Hooks PrivacyDisplayController.requestApplyingPDState(IZZ)V so toggling Privacy
+    Display or changing its level applies native SurfaceFlinger white-point reduction
+    (reduce_bright_colors) and anti-glance desaturation (ColorDisplayManager.setSaturationLevel),
+    saving and restoring the user's original Extra Dim values when turned off.
+    """
+    pdc = find_smali(srv_dir, "com/android/server/wm/PrivacyDisplayController.smali")
+    if not pdc:
+        print("  [!] Note: PrivacyDisplayController.smali not found; skipping software privacy display")
+        return
+    st = pdc.read_text(encoding="utf-8")
+    if "applySoftwarePrivacyFilter(Landroid/content/Context;ZI)V" in st:
+        return
+
+    hook_target = (
+        ".method public final requestApplyingPDState(IZZ)V\n"
+        "    .registers 6\n"
+    )
+    if hook_target not in st:
+        # Handle apktool `.locals 2` format too
+        import re as _re
+        m_hdr = _re.search(
+            r"\.method public final requestApplyingPDState\(IZZ\)V\s+\.(registers|locals)\s+\d+\n",
+            st,
+        )
+        if not m_hdr:
+            raise RuntimeError("requestApplyingPDState(IZZ)V signature not found in PrivacyDisplayController.smali")
+        hook_target = m_hdr.group(0)
+
+    call_hook = (
+        hook_target
+        + "\n"
+        + "    iget-object v0, p0, Lcom/android/server/wm/PrivacyDisplayController;->mContext:Landroid/content/Context;\n\n"
+        + "    iget v1, p0, Lcom/android/server/wm/PrivacyDisplayController;->mPrivacyDisplayLevel:I\n\n"
+        + "    invoke-static {v0, p2, v1}, Lcom/android/server/wm/PrivacyDisplayController;->applySoftwarePrivacyFilter(Landroid/content/Context;ZI)V\n"
+    )
+    st = st.replace(hook_target, call_hook, 1)
+
+    static_method = """
+.method public static applySoftwarePrivacyFilter(Landroid/content/Context;ZI)V
+    .registers 9
+
+    if-nez p0, :cond_pd_start
+
+    return-void
+
+    :cond_pd_start
+    :try_start_pd
+    invoke-virtual {p0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v0
+
+    const-string/jumbo v1, "leviathan_pd_active"
+
+    const/4 v2, 0x0
+
+    invoke-static {v0, v1, v2}, Landroid/provider/Settings$Secure;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v3
+
+    if-eqz p1, :cond_pd_off
+
+    if-nez v3, :cond_pd_apply
+
+    const-string/jumbo v4, "reduce_bright_colors_activated"
+
+    invoke-static {v0, v4, v2}, Landroid/provider/Settings$Secure;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v4
+
+    const-string/jumbo v5, "leviathan_pd_prev_rbc_on"
+
+    invoke-static {v0, v5, v4}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    const-string/jumbo v4, "reduce_bright_colors_level"
+
+    const/16 v5, 0x26
+
+    invoke-static {v0, v4, v5}, Landroid/provider/Settings$Secure;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v4
+
+    const-string/jumbo v5, "leviathan_pd_prev_rbc_lvl"
+
+    invoke-static {v0, v5, v4}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    const/4 v4, 0x1
+
+    invoke-static {v0, v1, v4}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    :cond_pd_apply
+    if-lez p2, :cond_pd_std
+
+    const/16 v3, 0x48
+
+    const/16 v4, 0x26
+
+    goto :cond_pd_set
+
+    :cond_pd_std
+    const/16 v3, 0x2d
+
+    const/16 v4, 0x46
+
+    :cond_pd_set
+    const-string/jumbo v5, "reduce_bright_colors_level"
+
+    invoke-static {v0, v5, v3}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    const-string/jumbo v5, "reduce_bright_colors_activated"
+
+    const/4 v1, 0x1
+
+    invoke-static {v0, v5, v1}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    const-class v5, Landroid/hardware/display/ColorDisplayManager;
+
+    invoke-virtual {p0, v5}, Landroid/content/Context;->getSystemService(Ljava/lang/Class;)Ljava/lang/Object;
+
+    move-result-object v5
+
+    check-cast v5, Landroid/hardware/display/ColorDisplayManager;
+
+    if-eqz v5, :cond_pd_done
+
+    invoke-virtual {v5, v4}, Landroid/hardware/display/ColorDisplayManager;->setSaturationLevel(I)Z
+
+    goto :cond_pd_done
+
+    :cond_pd_off
+    if-nez v3, :cond_pd_restore
+
+    return-void
+
+    :cond_pd_restore
+    invoke-static {v0, v1, v2}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    const-string/jumbo v4, "leviathan_pd_prev_rbc_on"
+
+    invoke-static {v0, v4, v2}, Landroid/provider/Settings$Secure;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v4
+
+    const-string/jumbo v5, "leviathan_pd_prev_rbc_lvl"
+
+    const/16 v1, 0x26
+
+    invoke-static {v0, v5, v1}, Landroid/provider/Settings$Secure;->getInt(Landroid/content/ContentResolver;Ljava/lang/String;I)I
+
+    move-result v5
+
+    const-string/jumbo v1, "reduce_bright_colors_level"
+
+    invoke-static {v0, v1, v5}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    const-string/jumbo v1, "reduce_bright_colors_activated"
+
+    invoke-static {v0, v1, v4}, Landroid/provider/Settings$Secure;->putInt(Landroid/content/ContentResolver;Ljava/lang/String;I)Z
+
+    const-class v5, Landroid/hardware/display/ColorDisplayManager;
+
+    invoke-virtual {p0, v5}, Landroid/content/Context;->getSystemService(Ljava/lang/Class;)Ljava/lang/Object;
+
+    move-result-object v5
+
+    check-cast v5, Landroid/hardware/display/ColorDisplayManager;
+
+    if-eqz v5, :cond_pd_done
+
+    const/16 v4, 0x64
+
+    invoke-virtual {v5, v4}, Landroid/hardware/display/ColorDisplayManager;->setSaturationLevel(I)Z
+    :try_end_pd
+    .catch Ljava/lang/Throwable; {:try_start_pd .. :try_end_pd} :catch_pd
+
+    :cond_pd_done
+    :catch_pd
+    return-void
+.end method
+"""
+    st = st.rstrip() + "\n" + static_method
+    pdc.write_text(st, encoding="utf-8", newline="\n")
+    print("  [+] Hooked PrivacyDisplayController for software Privacy Display (white-point + anti-glance saturation)")
+
 def patch_framework(fw_dir: Path) -> None:
     print("Patching framework.jar smali...")
     from smali_utils import next_smali_dir
