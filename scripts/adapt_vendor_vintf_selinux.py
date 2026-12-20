@@ -136,6 +136,22 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
                 shutil.copytree(src_d, dst_d, symlinks=True)
                 print(f"  [+] Copied S26U SAIV DB: vendor/{rel}")
 
+    # Apply M51 vendor overrides (proven 1.5::IRadio RIL stack + a73xqxx light/brightness HAL)
+    v_ovr = Path(__file__).resolve().parent.parent / "resources/m51/vendor_overrides/vendor"
+    if v_ovr.is_dir():
+        for src_f in sorted(v_ovr.rglob("*")):
+            if not src_f.is_file():
+                continue
+            rel = src_f.relative_to(v_ovr)
+            dst_f = work_dir / "vendor" / rel
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_f, dst_f)
+            if rel.as_posix().startswith("bin/hw/"):
+                dst_f.chmod(0o755)
+            else:
+                dst_f.chmod(0o644)
+        print("  [+] Applied M51 vendor overrides (1.5::IRadio RIL stack + a73xqxx light HAL)")
+
     # Stage original Android fs metadata (uid/gid/mode/capabilities) so pack_and_validate restores them
     meta_out = work_dir / "fs_meta"
     meta_out.mkdir(parents=True, exist_ok=True)
@@ -613,8 +629,9 @@ def adapt_vintf(work_dir: Path, m51_sys_dir: Path) -> None:
     vm = work_dir / "vendor/etc/vintf/manifest.xml"
     txt = vm.read_text(encoding="utf-8")
 
-    # FCM 4 -> 5 (keep M51 stock 1.4::IRadio — stock rild does not implement 1.5)
+    # FCM 4 -> 5 and upgrade IRadio manifest entry to 1.5 to match 1.5::IRadio RIL override
     txt = re.sub(r'type="device" target-level="4">', 'type="device" target-level="5">', txt)
+    txt = txt.replace("1.4::IRadio", "1.5::IRadio")
 
     # Remove HIDL configstore & HIDL vibrator blocks (AIDL shim replaces HIDL vibrator).
     # Negative lookahead (?:(?!</hal>).)*? ensures matching stays strictly inside a single <hal> element.
@@ -790,6 +807,18 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
             vfc_txt += "\n/(vendor|system/vendor)/bin/hw/android\\.hardware\\.vibrator-service\\.m51   u:object_r:hal_vibrator_default_exec:s0\n"
         if "vendor_mac_permissions\\.xml" not in vfc_txt:
             vfc_txt += "\n/(vendor|system/vendor)/etc/selinux/vendor_mac_permissions\\.xml   u:object_r:mac_perms_file:s0\n"
+        ovr_fc = [
+            ("/(vendor|system/vendor)/bin/hw/rild", "u:object_r:rild_exec:s0"),
+            ("/(vendor|system/vendor)/bin/hw/vendor\\.samsung\\.hardware\\.light-service", "u:object_r:hal_light_default_exec:s0"),
+            ("/(vendor|system/vendor)/lib64/libSemDataProps\\.so", "u:object_r:vendor_file:s0"),
+            ("/(vendor|system/vendor)/lib64/libSemTelephonyProps\\.so", "u:object_r:vendor_file:s0"),
+            ("/(vendor|system/vendor)/lib64/libqmiservices-ext\\.so", "u:object_r:vendor_file:s0"),
+            ("/(vendor|system/vendor)/lib64/libqmiservices\\.so", "u:object_r:vendor_file:s0"),
+            ("/(vendor|system/vendor)/lib64/libsemnativecarrierfeature\\.so", "u:object_r:vendor_file:s0"),
+        ]
+        for pat, ctx in ovr_fc:
+            if pat.split("/")[-1] not in vfc_txt:
+                vfc_txt += f"\n{pat}   {ctx}\n"
         vfc.write_text(vfc_txt, encoding="utf-8", newline="\n")
 
     # Fix com.samsung.android.kgclient (oem_5959) SELinux context lookup failure in Zygote
