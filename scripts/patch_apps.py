@@ -569,6 +569,76 @@ def patch_samsung_camera(dec_dir: Path) -> None:
     )
 
 
+def patch_fota_agent(dec_dir: Path) -> None:
+    """Add 'Local update' to Software Update (FotaAgent.apk) 3-dot menu.
+
+    Opens the system ZIP picker, resolves storage path, confirms via dialog,
+    writes /cache/recovery/openrecoveryscript (install <zip> + reboot system),
+    and reboots directly into TWRP recovery.
+    """
+    print("Patching FotaAgent.apk smali (Local update in 3-dot menu)...")
+    payload_dir = Path(__file__).resolve().parent / "smali_payloads" / "fotaagent" / "com" / "leviathan" / "fota"
+    fmp = find_smali(dec_dir, "com/idm/fotaagent/enabler/ui/common/FotaMenuProvider.smali")
+    # Put our helper classes into the same smali* root as FotaMenuProvider
+    smali_root = fmp
+    while smali_root.parent != dec_dir:
+        smali_root = smali_root.parent
+    out_pkg = smali_root / "com" / "leviathan" / "fota"
+    out_pkg.mkdir(parents=True, exist_ok=True)
+    for sf in payload_dir.glob("*.smali"):
+        shutil.copy2(sf, out_pkg / sf.name)
+
+    ft = fmp.read_text(encoding="utf-8")
+    if "LocalUpdateFragment" in ft:
+        return
+
+    # 1. Add 'Local update' menu item in onCreateMenu(Landroid/view/Menu;Landroid/view/MenuInflater;)V
+    m_cm = re.search(
+        r"(\.method public onCreateMenu\(Landroid/view/Menu;Landroid/view/MenuInflater;\)V\s+\.(registers|locals)\s+(\d+))(.*?)(return-void)",
+        ft,
+        re.S,
+    )
+    if not m_cm:
+        raise RuntimeError("onCreateMenu not found in FotaMenuProvider.smali")
+    dir_kind = m_cm.group(2)
+    orig_n = int(m_cm.group(3))
+    new_n = max(orig_n, 6 if dir_kind == "registers" else 4)
+    new_hdr = f".method public onCreateMenu(Landroid/view/Menu;Landroid/view/MenuInflater;)V\n    .{dir_kind} {new_n}"
+    add_item = (
+        "    const/4 v0, 0x0\n\n"
+        "    const v1, 0x7f7f0001\n\n"
+        "    const/16 v2, 0x63\n\n"
+        '    const-string v3, "Local update"\n\n'
+        "    invoke-interface {p1, v0, v1, v2, v3}, Landroid/view/Menu;->add(IIILjava/lang/CharSequence;)Landroid/view/MenuItem;\n\n"
+        "    return-void"
+    )
+    ft = ft[:m_cm.start(1)] + new_hdr + m_cm.group(4) + add_item + ft[m_cm.end(5):]
+
+    # 2. Handle 'Local update' click at top of onMenuItemSelected(Landroid/view/MenuItem;)Z
+    m_sel = re.search(
+        r"(\.method public onMenuItemSelected\(Landroid/view/MenuItem;\)Z\s+\.(registers|locals)\s+\d+\n)",
+        ft,
+    )
+    if not m_sel:
+        raise RuntimeError("onMenuItemSelected not found in FotaMenuProvider.smali")
+    sel_hook = (
+        m_sel.group(1)
+        + "\n"
+        + "    invoke-interface {p1}, Landroid/view/MenuItem;->getItemId()I\n\n"
+        + "    move-result v0\n\n"
+        + "    const v1, 0x7f7f0001\n\n"
+        + "    if-ne v0, v1, :cond_not_local_update\n\n"
+        + "    iget-object v0, p0, Lcom/idm/fotaagent/enabler/ui/common/FotaMenuProvider;->activity:Lh/r;\n\n"
+        + "    invoke-static {v0}, Lcom/leviathan/fota/LocalUpdateFragment;->launch(Landroid/app/Activity;)V\n\n"
+        + "    const/4 v0, 0x1\n\n"
+        + "    return v0\n\n"
+        + "    :cond_not_local_update\n"
+    )
+    ft = ft[:m_sel.start(1)] + sel_hook + ft[m_sel.end(1):]
+    fmp.write_text(ft, encoding="utf-8", newline="\n")
+    print("  [+] Added 'Local update' menu item & OpenRecoveryScript flasher to FotaAgent.apk")
+
+
 def patch_smart_capture(dec_dir: Path) -> None:
     """Fix Screen Recorder not saving MP4 on Galaxy M51.
 
@@ -957,6 +1027,7 @@ def main() -> int:
         ("MotionPhoto.apk", sys_dir / "app/MotionPhoto/MotionPhoto.apk", patch_motion_photo, None),
         ("GlobalPostProcMgr.apk", sys_dir / "priv-app/GlobalPostProcMgr/GlobalPostProcMgr.apk", patch_global_postproc, None),
         ("SmartCapture.apk", sys_dir / "app/SmartCapture/SmartCapture.apk", patch_smart_capture, None),
+        ("FotaAgent.apk", sys_dir / "priv-app/FotaAgent/FotaAgent.apk", patch_fota_agent, None),
         ("SpriteWallpaper.apk", sys_dir / "priv-app/SpriteWallpaper/SpriteWallpaper.apk", lambda d: patch_sprite_wallpaper(d, fps_ratio), None),
     ]
 
