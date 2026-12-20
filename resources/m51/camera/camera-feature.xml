@@ -151,6 +151,10 @@
     <local name="SUPPORT_HYPER_LAPSE_NIGHT" value="true" />
 
     <!-- Multi-camera features -->
+    <local name="BACK_NORMAL_CAMERA_ID" value="0"/>
+    <local name="BACK_HIGH_RESOLUTION_CAMERA_ID" value="0"/>
+    <local name="BACK_TELE_CAMERA_ID" value="0"/>
+    <local name="BACK_SECOND_TELE_CAMERA_ID" value="0"/>
     <local name="BACK_WIDE_CAMERA_ID" value="50"/>
     <local name="BACK_MACRO_CAMERA_ID" value="54"/>
     <local name="FRONT_CROP_FOV_CAMERA_ID" value="3"/>

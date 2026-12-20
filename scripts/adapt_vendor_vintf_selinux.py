@@ -1537,7 +1537,6 @@ def trim_dexpreopt_and_nonfeature_bloat(work_dir: Path) -> None:
         "system/system/etc/sysconfig/feature-a11y-preload.xml",
         "system/system/app/VoiceAccess",
         "system/system/etc/sysconfig/feature-a11y-preload-voacc.xml",
-        "product/app/Chrome",
         "product/app/YouTube",
         "product/app/Maps",
         "product/app/Gmail2",

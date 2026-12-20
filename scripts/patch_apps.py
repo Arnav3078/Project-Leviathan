@@ -466,6 +466,42 @@ def patch_samsung_camera(dec_dir: Path) -> None:
     else:
         print("  [!] Note: resolution enum lookup not matched; camera-feature.xml fixes still apply")
 
+    # Guard capability lookup (e.g. Laa/h;->c(Ljava/lang/String;)Loa/c0;) against missing camera IDs (e.g. "56")
+    for sm in dec_dir.rglob("*.smali"):
+        sc = sm.read_text(encoding="utf-8", errors="ignore")
+        if "There is no capability for : " not in sc:
+            continue
+        m_cap = re.search(
+            r"(\.method public c\(Ljava/lang/String;\)(L[^;]+;).*?)(:catch_\w+\s+new-instance [vp]\d+, Ljava/lang/IllegalArgumentException;.*?throw [vp]\d+)(.*?\.end method)",
+            sc,
+            re.S,
+        )
+        if m_cap:
+            m_cls = re.search(r"^\.class .* (L[^;]+;)", sc, re.M)
+            cls_t = m_cls.group(1)
+            ret_t = m_cap.group(2)
+            # Extract catch label and replace throw with fallback to camera "0"
+            catch_lbl = m_cap.group(3).splitlines()[0].strip()
+            fallback = (
+                f"{catch_lbl}\n"
+                '    const-string v0, "0"\n\n'
+                "    invoke-virtual {v0, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
+                "    move-result v1\n\n"
+                "    if-nez v1, :cond_cap_throw\n\n"
+                f"    invoke-virtual {{p0, v0}}, {cls_t}->c(Ljava/lang/String;){ret_t}\n\n"
+                "    move-result-object p0\n\n"
+                "    return-object p0\n\n"
+                "    :cond_cap_throw\n"
+                "    new-instance p0, Ljava/lang/IllegalArgumentException;\n\n"
+                '    const-string v0, "There is no capability for : 0"\n\n'
+                "    invoke-direct {p0, v0}, Ljava/lang/IllegalArgumentException;-><init>(Ljava/lang/String;)V\n\n"
+                "    throw p0"
+            )
+            new_sc = sc[:m_cap.start(3)] + fallback + sc[m_cap.end(3):]
+            sm.write_text(new_sc, encoding="utf-8", newline="\n")
+            print(f"  [+] Guarded {sm.name}:c(String) to fall back to camera 0 on missing camera ID")
+        break
+
     _patch_encoder_color_format(
         dec_dir,
         "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",

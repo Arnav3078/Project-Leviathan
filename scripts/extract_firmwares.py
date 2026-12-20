@@ -182,6 +182,24 @@ def extract_s26u(s26u_zip: Path, out_root: Path) -> dict[str, Path]:
         fs_out[short] = dest
         meta_map[short] = meta_tsv
 
+    # Extract S26U vendor_a (if present) into s26_dir/vendor so Gallery AI SAIV DBs can be copied
+    if "vendor_a" in parts and parts["vendor_a"].stat().st_size > 0:
+        v_dest = s26_dir / "vendor"
+        extract_erofs(parts["vendor_a"], v_dest, meta_tsv=None)
+        parts["vendor_a"].unlink(missing_ok=True)
+        fs_out["vendor"] = v_dest
+        # Keep only SAIV DBs from S26U vendor to save runner disk space
+        for child in list(v_dest.iterdir()):
+            if child.name == "saiv":
+                continue
+            elif child.name == "etc":
+                for ec in list(child.iterdir()):
+                    if ec.name != "saiv":
+                        shutil.rmtree(ec, ignore_errors=True) if ec.is_dir() else ec.unlink(missing_ok=True)
+            else:
+                shutil.rmtree(child, ignore_errors=True) if child.is_dir() else child.unlink(missing_ok=True)
+        print("  [+] Staged S26U vendor SAIV DBs for Gallery AI")
+
     fs_out["meta"] = meta_map
 
     for left in (s26_dir / "parts").glob("*.img"):
