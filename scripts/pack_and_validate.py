@@ -424,7 +424,7 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
         mount_pt = "/" if pname == "system" else f"/{pname}"
         cmd = sudo_p + [
             "mkfs.erofs",
-            "-zlz4hc,9",
+            "-zlz4hc,12",
             "-Enoinline_data",
             "-b", "4096",
             "-T", "1640995200",

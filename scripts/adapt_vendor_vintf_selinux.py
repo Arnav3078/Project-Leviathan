@@ -1660,6 +1660,7 @@ def trim_dexpreopt_and_nonfeature_bloat(work_dir: Path) -> None:
         "system/system/priv-app/GameDriver-SM8750",
         "system/system/priv-app/GameDriver-SM8850",
         "product/app/Drive",
+        "product/app/Photos",
         "product/app/GoogleTTS",
         "system/system/priv-app/EarphoneTypeC",
         "system/system/etc/permissions/privapp-permissions-com.samsung.android.app.earphonetypec.xml",
