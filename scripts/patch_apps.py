@@ -676,7 +676,7 @@ def patch_wallpaper_res(
                         "-pix_fmt",
                         "yuv420p",
                         "-crf",
-                        "20",
+                        "26",
                         "-g",
                         "1",
                         "-preset",
