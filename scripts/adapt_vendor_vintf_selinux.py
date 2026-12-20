@@ -113,6 +113,12 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
     if s26_vendor and s26_vendor.exists():
         saiv_rels = (
             "etc/saiv/image_understanding/db/hs_segmenter",
+            "etc/saiv/image_understanding/db/pet_detector",
+            "etc/saiv/image_understanding/db/pet_mypetsearch",
+            "etc/saiv/image_understanding/db/aig_classifier",
+            "etc/saiv/image_understanding/db/aig_document_classifier",
+            "etc/saiv/image_understanding/db/aig_document_detector",
+            "etc/saiv/image_understanding/db/sce_detector",
             "saiv/image_understanding/db/pet_detector",
             "saiv/image_understanding/db/pet_mypetsearch",
             "saiv/image_understanding/db/aig_classifier",
@@ -1194,8 +1200,12 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "persist.sys.scrollingcache": "3",
         "debug.performance.tuning": "1",
         "video.accelerate.hw": "1",
-        "ro.sys.fw.bg_apps_limit": "48",
-        "sys.sysctl.swappiness": "60",
+        "ro.sys.fw.bg_apps_limit": "32",
+        "sys.sysctl.swappiness": "130",
+        "ro.slmk.dha_cached_max": "16",
+        "ro.slmk.dha_empty_max": "16",
+        "ro.slmk.custom_sw_limit": "300",
+        "ro.slmk.upgrade_pressure": "50",
         "dalvik.vm.dex2oat-threads": "8",
         "dalvik.vm.boot-dex2oat-threads": "8",
         "dalvik.vm.image-dex2oat-threads": "8",
@@ -1250,7 +1260,11 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "persist.sys.unica.nativeblur": "true",
         "renderthread.skia.reduceopstasksplitting": "true",
         "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
-        "sys.sysctl.swappiness": "60",
+        "sys.sysctl.swappiness": "130",
+        "ro.slmk.dha_cached_max": "16",
+        "ro.slmk.dha_empty_max": "16",
+        "ro.slmk.custom_sw_limit": "300",
+        "ro.slmk.upgrade_pressure": "50",
         "ro.sf.blurs_are_expensive": None,
         "debug.renderengine.backend": None,
         "media.stagefright.thumbnail.prefer_hw_codecs": "true",
@@ -1417,9 +1431,10 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
     perf_rc.write_text(
         "on property:sys.boot_completed=1\n"
         "    # Reduce kswapd0 CPU thrash and keep filesystem metadata cached\n"
-        "    write /proc/sys/vm/swappiness 60\n"
-        "    write /proc/sys/vm/vfs_cache_pressure 50\n"
-        "    write /proc/sys/vm/dirty_ratio 20\n"
+        "    write /proc/sys/vm/swappiness 130\n"
+        "    write /proc/sys/vm/vfs_cache_pressure 80\n"
+        "    write /proc/sys/vm/dirty_ratio 15\n"
+        "    write /proc/sys/vm/watermark_scale_factor 50\n"
         "    write /proc/sys/vm/dirty_background_ratio 5\n"
         "    # Larger I/O read-ahead buffer for snappier app & One UI loading\n"
         "    write /sys/block/sda/queue/read_ahead_kb 1024\n"

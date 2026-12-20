@@ -472,7 +472,7 @@ def patch_samsung_camera(dec_dir: Path) -> None:
         if "There is no capability for : " not in sc:
             continue
         m_cap = re.search(
-            r"(\.method public c\(Ljava/lang/String;\)(L[^;]+;).*?)(:catch_\w+\s+new-instance [vp]\d+, Ljava/lang/IllegalArgumentException;.*?throw [vp]\d+)(.*?\.end method)",
+            r"(\.method public c\(Ljava/lang/String;\)(L[^;]+;)\s+\.registers\s+(\d+))(.*?)(:catch_\w+\s+new-instance [vp]\d+, Ljava/lang/IllegalArgumentException;.*?throw [vp]\d+)(.*?\.end method)",
             sc,
             re.S,
         )
@@ -480,26 +480,38 @@ def patch_samsung_camera(dec_dir: Path) -> None:
             m_cls = re.search(r"^\.class .* (L[^;]+;)", sc, re.M)
             cls_t = m_cls.group(1)
             ret_t = m_cap.group(2)
-            # Extract catch label and replace throw with fallback to camera "0"
-            catch_lbl = m_cap.group(3).splitlines()[0].strip()
+            orig_regs = int(m_cap.group(3))
+            # Save `this` (p0) into a fresh local register before :try_start overwrites p0;
+            # using p0 inside :catch causes VerifyError (v6 type=Conflict).
+            new_regs = orig_regs + 1
+            this_reg = f"v{orig_regs - 2}"
+            header = f".method public c(Ljava/lang/String;){ret_t}\n    .registers {new_regs}\n\n    move-object/from16 {this_reg}, p0"
+            catch_lbl = m_cap.group(5).splitlines()[0].strip()
             fallback = (
                 f"{catch_lbl}\n"
                 '    const-string v0, "0"\n\n'
                 "    invoke-virtual {v0, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
                 "    move-result v1\n\n"
                 "    if-nez v1, :cond_cap_throw\n\n"
-                f"    invoke-virtual {{p0, v0}}, {cls_t}->c(Ljava/lang/String;){ret_t}\n\n"
-                "    move-result-object p0\n\n"
-                "    return-object p0\n\n"
+                f"    invoke-virtual/range {{{this_reg} .. {this_reg}}}, {cls_t}->hashCode()I\n\n"
+                "    move-result v1\n\n"
+                f"    invoke-virtual {{{this_reg}, v0}}, {cls_t}->c(Ljava/lang/String;){ret_t}\n\n"
+                "    move-result-object v0\n\n"
+                "    return-object v0\n\n"
                 "    :cond_cap_throw\n"
-                "    new-instance p0, Ljava/lang/IllegalArgumentException;\n\n"
-                '    const-string v0, "There is no capability for : 0"\n\n'
-                "    invoke-direct {p0, v0}, Ljava/lang/IllegalArgumentException;-><init>(Ljava/lang/String;)V\n\n"
-                "    throw p0"
+                "    new-instance v0, Ljava/lang/IllegalArgumentException;\n\n"
+                '    const-string v1, "There is no capability for : 0"\n\n'
+                "    invoke-direct {v0, v1}, Ljava/lang/IllegalArgumentException;-><init>(Ljava/lang/String;)V\n\n"
+                "    throw v0"
             )
-            new_sc = sc[:m_cap.start(3)] + fallback + sc[m_cap.end(3):]
+            # Clean redundant hashCode check — just invoke c("0") using saved this_reg
+            fallback = fallback.replace(
+                f"    invoke-virtual/range {{{this_reg} .. {this_reg}}}, {cls_t}->hashCode()I\n\n    move-result v1\n\n",
+                "",
+            )
+            new_sc = sc[:m_cap.start(1)] + header + m_cap.group(4) + fallback + m_cap.group(6) + sc[m_cap.end(6):]
             sm.write_text(new_sc, encoding="utf-8", newline="\n")
-            print(f"  [+] Guarded {sm.name}:c(String) to fall back to camera 0 on missing camera ID")
+            print(f"  [+] Guarded {sm.name}:c(String) (saved this in {this_reg}, .registers {new_regs}) to fall back to camera 0")
         break
 
     _patch_encoder_color_format(
