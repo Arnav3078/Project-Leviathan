@@ -670,7 +670,9 @@
 
     const-string v1, "null"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "bluejay_beta"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -703,7 +705,9 @@
     :cond_0
     const-string v0, "persist.sys.pif.device"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "bluejay"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -736,7 +740,9 @@
     :cond_1
     const-string v0, "persist.sys.pif.manufacturer"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "Google"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -769,7 +775,9 @@
     :cond_2
     const-string v0, "persist.sys.pif.brand"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "google"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -802,7 +810,9 @@
     :cond_3
     const-string v0, "persist.sys.pif.model"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "Pixel 6a"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -835,7 +845,9 @@
     :cond_4
     const-string v0, "persist.sys.pif.release"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "CANARY"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -868,7 +880,9 @@
     :cond_5
     const-string v0, "persist.sys.pif.incremental"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "17159518"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -901,7 +915,9 @@
     :cond_6
     const-string v0, "persist.sys.pif.id"
 
-    invoke-static {v0, v1}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
+    const-string v2, "ZP11.261120.006"
+
+    invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
     move-result-object v0
 
@@ -934,7 +950,7 @@
     :cond_7
     const-string v0, "persist.sys.pif.fingerprint"
 
-    const-string v2, "google/felix_beta/felix:CANARY/ZP11.261016.008/16754936:user/release-keys"
+    const-string v2, "google/bluejay_beta/bluejay:CANARY/ZP11.261120.006/17159518:user/release-keys"
 
     invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
@@ -969,7 +985,7 @@
     :cond_8
     const-string v0, "persist.sys.pif.security_patch"
 
-    const-string v2, "2026-11-05"
+    const-string v2, "2026-12-05"
 
     invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 
@@ -1004,7 +1020,7 @@
     :cond_9
     const-string v0, "persist.sys.pif.first_api_level"
 
-    const-string v2, "33"
+    const-string v2, "32"
 
     invoke-static {v0, v2}, Landroid/os/SemSystemProperties;->get(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;
 

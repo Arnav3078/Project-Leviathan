@@ -212,9 +212,9 @@ def patch_sec_settings(dec_dir: Path) -> None:
         raise RuntimeError(f"Missing banner or sec_software_info_settings.xml (banner={banner_src.exists()}, xml={sw_xml.exists()})")
 
     # Add Galaxy M51 device photo at the top of About phone
-    m51_photo_src = Path(__file__).resolve().parent.parent / "resources" / "m51" / "settings" / "m51_device_photo.jpg"
+    m51_photo_src = Path(__file__).resolve().parent.parent / "resources" / "m51" / "settings" / "m51_device_photo.png"
     if m51_photo_src.exists():
-        p_drawable = dec_dir / "res" / "drawable-nodpi" / "leviathan_m51_photo.jpg"
+        p_drawable = dec_dir / "res" / "drawable-nodpi" / "leviathan_m51_photo.png"
         p_drawable.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(m51_photo_src, p_drawable)
         p_layout = dec_dir / "res" / "layout" / "leviathan_m51_about_photo.xml"
@@ -224,7 +224,6 @@ def patch_sec_settings(dec_dir: Path) -> None:
             '<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"\n'
             '    android:layout_width="match_parent"\n'
             '    android:layout_height="wrap_content"\n'
-            '    android:background="#000000">\n'
             '    <androidx.appcompat.widget.AppCompatImageView\n'
             '        android:layout_width="match_parent"\n'
             '        android:layout_height="180.0dp"\n'
@@ -562,6 +561,30 @@ def patch_samsung_camera(dec_dir: Path) -> None:
     if not cap_found:
         print("  [!] Note: 'There is no capability for : ' not found in SamsungCamera.apk")
 
+    # Guard FrontCameraIdList lookup (e.g. tg/l0.b) against missing mode IDs (e.g. 28)
+    for sm in dec_dir.rglob("*.smali"):
+        sc = sm.read_text(encoding="utf-8", errors="ignore")
+        if "There is no matched FrontCameraIdList with : " not in sc:
+            continue
+        m_fl = re.search(
+            r"(\.method public final b\(IZ\)Lcb/y;.*?)(invoke-static \{([vp]\d+), [vp]\d+\}, Ljava/util/Objects;->requireNonNull\(Ljava/lang/Object;Ljava/lang/String;\)Ljava/lang/Object;)(.*?\.end method)",
+            sc,
+            re.S,
+        )
+        if m_fl:
+            reg = m_fl.group(3)
+            guard_fl = (
+                f"if-nez {reg}, :cond_front_id_ok\n\n"
+                "    sget-object p0, Lcb/y;->FRONT_NORMAL:Lcb/y;\n\n"
+                "    return-object p0\n\n"
+                "    :cond_front_id_ok\n"
+                f"    {m_fl.group(2)}"
+            )
+            sc = sc[:m_fl.start(2)] + guard_fl + sc[m_fl.end(2):]
+            sm.write_text(sc, encoding="utf-8", newline="\n")
+            print(f"  [+] Guarded {sm.name}:b(IZ) FrontCameraIdList lookup to fall back to FRONT_NORMAL")
+        break
+
     _patch_encoder_color_format(
         dec_dir,
         "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",
@@ -664,6 +687,15 @@ def patch_smart_capture(dec_dir: Path) -> None:
             sc,
             flags=re.S,
         )
+        # Also skip forced AVCMainProfileLevel4 (Level 4 rejects 1080x2400@60fps on c2.android.avc.encoder)
+        new_sc, n_lvl = re.subn(
+            r'(const-string [vp]\d+, "initVideoCodec : apply AVCMainProfileLevel4".*?)(const-string [vp]\d+, "profile"\s+invoke-virtual \{[^}]+\}, Landroid/media/MediaFormat;->setInteger\(Ljava/lang/String;I\)V\s+iget-object [vp]\d+, [vp]\d+, [^\n]+\s+const-string [vp]\d+, "level"\s+invoke-virtual \{[^}]+\}, Landroid/media/MediaFormat;->setInteger\(Ljava/lang/String;I\)V)',
+            r"\1# Skipped forced AVCMainProfileLevel4 for Codec2 compatibility",
+            new_sc,
+            flags=re.S,
+        )
+        if n_lvl > 0:
+            print(f"  [+] Removed forced AVCMainProfileLevel4 cap in {sm.name} ({n_lvl} site(s))")
         if n > 0:
             sm.write_text(new_sc, encoding="utf-8", newline="\n")
             patched += n
