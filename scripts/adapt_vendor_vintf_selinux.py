@@ -108,7 +108,27 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
     else:
         (work_dir / "odm").mkdir(parents=True, exist_ok=True)
 
-    # Keep M51 stock vendor/saiv & singletake (avoid copying S26U's 1.5GB SM8850 NPU blobs into M51 vendor)
+    # Copy S26U Gallery AI / PhotoEditor SAIV model DBs (fixes libPetDetector/AI Editor crashes)
+    s26_vendor = Path(s26["vendor"]) if s26.get("vendor") else None
+    if s26_vendor and s26_vendor.exists():
+        saiv_rels = (
+            "etc/saiv/image_understanding/db/hs_segmenter",
+            "saiv/image_understanding/db/pet_detector",
+            "saiv/image_understanding/db/pet_mypetsearch",
+            "saiv/image_understanding/db/aig_classifier",
+            "saiv/image_understanding/db/aig_document_classifier",
+            "saiv/image_understanding/db/aig_document_detector",
+            "saiv/image_understanding/db/sce_detector",
+        )
+        for rel in saiv_rels:
+            src_d = s26_vendor / rel
+            dst_d = work_dir / "vendor" / rel
+            if src_d.is_dir():
+                if dst_d.exists():
+                    shutil.rmtree(dst_d)
+                dst_d.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(src_d, dst_d, symlinks=True)
+                print(f"  [+] Copied S26U SAIV DB: vendor/{rel}")
 
     # Stage original Android fs metadata (uid/gid/mode/capabilities) so pack_and_validate restores them
     meta_out = work_dir / "fs_meta"
@@ -771,9 +791,15 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
     if plat_seapp.exists():
         sa_txt = plat_seapp.read_text(encoding="utf-8")
         kg_rule = "user=oem_5959 seinfo=platform name=com.samsung.android.kgclient domain=platform_app type=app_data_file levelFrom=all"
+        extra_rules = []
         if "name=com.samsung.android.kgclient" not in sa_txt:
-            plat_seapp.write_text(sa_txt.rstrip() + "\n" + kg_rule + "\n", encoding="utf-8", newline="\n")
-            print("  [+] Added com.samsung.android.kgclient (oem_5959) entry to plat_seapp_contexts")
+            extra_rules.append(kg_rule)
+        spay_rule = "user=oem_5279 seinfo=platform name=com.samsung.android.spayfw domain=platform_app type=app_data_file levelFrom=all"
+        if "name=com.samsung.android.spayfw" not in sa_txt:
+            extra_rules.append(spay_rule)
+        if extra_rules:
+            plat_seapp.write_text(sa_txt.rstrip() + "\n" + "\n".join(extra_rules) + "\n", encoding="utf-8", newline="\n")
+            print(f"  [+] Added {len(extra_rules)} OEM seapp_contexts rule(s): kgclient/spayfw")
 
     # Android 17 SELinuxMMAC sets ignore_mac_permissions_package=true and rejects any <signer> whose only
     # child is <package>...</package>; hoist nested <seinfo> to <signer> and strip <package> tags.
