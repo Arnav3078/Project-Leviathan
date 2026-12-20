@@ -2993,6 +2993,34 @@ def patch_telephony(tel_dir: Path) -> None:
     if 'const-string v4, "ro.vendor.api_level"' in txt:
         print("  UiccController already handles ro.vendor.api_level")
 
+    # Prevent S26U-only CP-AI telemetry RIL requests (OEM_SET_CPAI_DATA_GATHERING /
+    # OEM_SET_CPAI_DEV_APP_MESSAGE) from hanging M51 rild and triggering RilMonitor.restartProcess(),
+    # which kills rild and drops epdgd/imsd VoLTE callbacks.
+    sem_ril = find_smali(tel_dir, "com/android/internal/telephony/SemRIL.smali")
+    srt = sem_ril.read_text(encoding="utf-8")
+    cpai_patched = 0
+    for sig in (
+        "setCpaiDataGathering(IIIILandroid/os/Message;)V",
+        "setCpaiDevAppMessage(II[BLandroid/os/Message;)V",
+    ):
+        if sig in srt:
+            srt, n = replace_method_body(srt, sig, "    .locals 0\n\n    return-void")
+            cpai_patched += n
+    if cpai_patched:
+        sem_ril.write_text(srt, encoding="utf-8", newline="\n")
+        print(f"  [+] Stubbed {cpai_patched} SemRIL CPAI telemetry method(s) to prevent rild restarts")
+    else:
+        # Generic fallback: stub any setCpai*(...)V methods
+        def _stub_cpai(m):
+            nonlocal cpai_patched
+            cpai_patched += 1
+            hdr = m.group(1)
+            return f"{hdr}\n    .locals 0\n\n    return-void\n.end method"
+        srt, _ = re.subn(r"(\.method public (?:blacklist )?setCpai\w+\([^\n]+\)V).*?\.end method", _stub_cpai, srt, flags=re.S)
+        if cpai_patched:
+            sem_ril.write_text(srt, encoding="utf-8", newline="\n")
+            print(f"  [+] Stubbed {cpai_patched} SemRIL CPAI telemetry method(s) via fallback")
+
 
 def patch_keystoreutils(sku_dir: Path) -> None:
     print("Patching samsungkeystoreutils.jar smali...")
