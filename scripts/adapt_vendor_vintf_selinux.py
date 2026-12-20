@@ -1307,6 +1307,8 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
     # Preserve ALL S26U AI/Bixby/Search Intelligence/Gallery features while setting M51 HW & AI/NowBrief flags
     ff_updates = {
         "SEC_FLOATING_FEATURE_AUDIO_CONFIG_RECORDALIVE_LIB_VERSION": "07010",
+        "SEC_FLOATING_FEATURE_AUDIO_NUMBER_OF_SPEAKER": "2",
+        "SEC_FLOATING_FEATURE_AUDIO_SUPPORT_DUAL_SPEAKER": "TRUE",
         "SEC_FLOATING_FEATURE_COMMON_CONFIG_MDNIE_MODE": "62481",
         "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_WIDE": "0",
         "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_UW": "50",
@@ -1404,6 +1406,45 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         if new_txt != txt:
             mp.write_text(new_txt, encoding="utf-8", newline="\n")
             ET.parse(mp)
+
+    # Enable safe Dual / Stereo Speaker on Galaxy M51 media playback (bottom WSA speaker + top RX earpiece).
+    # Leaves <path name="spk"/> (used by call-speaker / voip / wifi-call-speaker) and <path name="handset"/>
+    # completely stock so calls stay clear with zero echo, and keeps earpiece gain conservative (vol 76).
+    mp_idp = work_dir / "vendor/etc/mixer_paths_idp.xml"
+    if mp_idp.exists():
+        mt = mp_idp.read_text(encoding="utf-8")
+        # 2a. Add earpiece receiver path (safe volume 76, stock G_6_DB enum) to <path name="speaker">
+        spk_pat = r'(<path name="speaker">\s*<path name="spk"\s*/>\s*)(</path>)'
+        if re.search(spk_pat, mt) and 'name="RX_RX0 Digital Volume"' not in re.search(r'<path name="speaker">.*?</path>', mt, re.S).group(0):
+            mt = re.sub(
+                spk_pat,
+                r'\1<path name="rcv" />\n        <ctl name="RX_RX0 Digital Volume" value="76" />\n        <ctl name="EAR PA Gain" value="G_6_DB" />\n    \2',
+                mt,
+                count=1,
+            )
+        # 2b. Mirror media playback MultiMedia mixers from WSA_CDC_DMA_RX_0 -> RX_CDC_DMA_RX_0
+        # (excludes audio-playback-voip speaker so VoIP calls stay single-speaker/echo-free)
+        mm_routes = (
+            ("deep-buffer-playback speaker", "MultiMedia1"),
+            ("primary-playback speaker", "MultiMedia11"),
+            ("low-latency-playback speaker", "MultiMedia5"),
+            ("audio-ull-playback speaker", "MultiMedia8"),
+            ("compress-offload-playback speaker", "MultiMedia4"),
+            ("compress-offload-playback2 speaker", "MultiMedia7"),
+            ("mmap-playback speaker", "MultiMedia16"),
+        )
+        added_routes = 0
+        for p_name, mm in mm_routes:
+            wsa_ctl = f'<ctl name="WSA_CDC_DMA_RX_0 Audio Mixer {mm}" value="1" />'
+            rx_ctl = f'<ctl name="RX_CDC_DMA_RX_0 Audio Mixer {mm}" value="1" />'
+            m_blk = re.search(rf'(<path name="{re.escape(p_name)}">)(.*?)(</path>)', mt, re.S)
+            if m_blk and wsa_ctl in m_blk.group(2) and rx_ctl not in m_blk.group(2):
+                new_body = m_blk.group(2).rstrip() + f"\n        {rx_ctl}\n    "
+                mt = mt[:m_blk.start(2)] + new_body + mt[m_blk.end(2):]
+                added_routes += 1
+        mp_idp.write_text(mt, encoding="utf-8", newline="\n")
+        ET.parse(mp_idp)
+        print(f"  [+] Enabled safe Dual/Stereo Speaker in mixer_paths_idp.xml (vol=76, mirrored {added_routes} media routes)")
 
     # GenUI permissions for SystemUI + AODService Now Brief cards
     sysui_perm = work_dir / "system/system/system_ext/etc/permissions/com.android.systemui.xml"
