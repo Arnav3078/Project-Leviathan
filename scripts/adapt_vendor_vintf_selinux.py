@@ -113,6 +113,7 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
     if s26_vendor and s26_vendor.exists():
         saiv_rels = (
             "etc/saiv/image_understanding/db/hs_segmenter",
+            "etc/saiv/image_understanding/db/fm",
             "etc/saiv/image_understanding/db/pet_detector",
             "etc/saiv/image_understanding/db/pet_mypetsearch",
             "etc/saiv/image_understanding/db/aig_classifier",
@@ -126,6 +127,10 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
             "saiv/image_understanding/db/aig_document_detector",
             "saiv/image_understanding/db/sce_detector",
         )
+        iu_db = s26_vendor / "etc/saiv/image_understanding/db"
+        if iu_db.is_dir():
+            avail = sorted(c.name for c in iu_db.iterdir())
+            print(f"  [i] S26U vendor etc/saiv/image_understanding/db subdirs: {avail}")
         for rel in saiv_rels:
             src_d = s26_vendor / rel
             dst_d = work_dir / "vendor" / rel
