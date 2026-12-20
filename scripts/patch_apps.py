@@ -467,52 +467,51 @@ def patch_samsung_camera(dec_dir: Path) -> None:
         print("  [!] Note: resolution enum lookup not matched; camera-feature.xml fixes still apply")
 
     # Guard capability lookup (e.g. Laa/h;->c(Ljava/lang/String;)Loa/c0;) against missing camera IDs (e.g. "56")
+    cap_found = False
     for sm in dec_dir.rglob("*.smali"):
         sc = sm.read_text(encoding="utf-8", errors="ignore")
         if "There is no capability for : " not in sc:
             continue
+        cap_found = True
         m_cap = re.search(
-            r"(\.method public c\(Ljava/lang/String;\)(L[^;]+;)\s+\.registers\s+(\d+))(.*?)(:catch_\w+\s+new-instance [vp]\d+, Ljava/lang/IllegalArgumentException;.*?throw [vp]\d+)(.*?\.end method)",
+            r"(\.method public c\(Ljava/lang/String;\)(L[^;]+;)\s+\.(registers|locals)\s+(\d+))(.*?)(:catch_\w+\s+new-instance [vp]\d+, Ljava/lang/IllegalArgumentException;.*?throw [vp]\d+)(.*?\.end method)",
             sc,
             re.S,
         )
-        if m_cap:
-            m_cls = re.search(r"^\.class .* (L[^;]+;)", sc, re.M)
-            cls_t = m_cls.group(1)
-            ret_t = m_cap.group(2)
-            orig_regs = int(m_cap.group(3))
-            # Save `this` (p0) into a fresh local register before :try_start overwrites p0;
-            # using p0 inside :catch causes VerifyError (v6 type=Conflict).
-            new_regs = orig_regs + 1
-            this_reg = f"v{orig_regs - 2}"
-            header = f".method public c(Ljava/lang/String;){ret_t}\n    .registers {new_regs}\n\n    move-object/from16 {this_reg}, p0"
-            catch_lbl = m_cap.group(5).splitlines()[0].strip()
-            fallback = (
-                f"{catch_lbl}\n"
-                '    const-string v0, "0"\n\n'
-                "    invoke-virtual {v0, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
-                "    move-result v1\n\n"
-                "    if-nez v1, :cond_cap_throw\n\n"
-                f"    invoke-virtual/range {{{this_reg} .. {this_reg}}}, {cls_t}->hashCode()I\n\n"
-                "    move-result v1\n\n"
-                f"    invoke-virtual {{{this_reg}, v0}}, {cls_t}->c(Ljava/lang/String;){ret_t}\n\n"
-                "    move-result-object v0\n\n"
-                "    return-object v0\n\n"
-                "    :cond_cap_throw\n"
-                "    new-instance v0, Ljava/lang/IllegalArgumentException;\n\n"
-                '    const-string v1, "There is no capability for : 0"\n\n'
-                "    invoke-direct {v0, v1}, Ljava/lang/IllegalArgumentException;-><init>(Ljava/lang/String;)V\n\n"
-                "    throw v0"
-            )
-            # Clean redundant hashCode check — just invoke c("0") using saved this_reg
-            fallback = fallback.replace(
-                f"    invoke-virtual/range {{{this_reg} .. {this_reg}}}, {cls_t}->hashCode()I\n\n    move-result v1\n\n",
-                "",
-            )
-            new_sc = sc[:m_cap.start(1)] + header + m_cap.group(4) + fallback + m_cap.group(6) + sc[m_cap.end(6):]
-            sm.write_text(new_sc, encoding="utf-8", newline="\n")
-            print(f"  [+] Guarded {sm.name}:c(String) (saved this in {this_reg}, .registers {new_regs}) to fall back to camera 0")
+        if not m_cap:
+            raise RuntimeError(f"Found 'There is no capability for : ' in {sm} but capability regex failed to match")
+        m_cls = re.search(r"^\.class .* (L[^;]+;)", sc, re.M)
+        cls_t = m_cls.group(1)
+        ret_t = m_cap.group(2)
+        dir_kind = m_cap.group(3)
+        orig_n = int(m_cap.group(4))
+        # Save `this` (p0) into a fresh local register before :try_start overwrites p0;
+        # using p0 inside :catch causes VerifyError (v6 type=Conflict).
+        new_n = orig_n + 1
+        this_reg = f"v{orig_n - 2}" if dir_kind == "registers" else f"v{orig_n}"
+        header = f".method public c(Ljava/lang/String;){ret_t}\n    .{dir_kind} {new_n}\n\n    move-object/from16 {this_reg}, p0"
+        catch_lbl = m_cap.group(6).splitlines()[0].strip()
+        fallback = (
+            f"{catch_lbl}\n"
+            '    const-string v0, "0"\n\n'
+            "    invoke-virtual {v0, p1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z\n\n"
+            "    move-result v1\n\n"
+            "    if-nez v1, :cond_cap_throw\n\n"
+            f"    invoke-virtual {{{this_reg}, v0}}, {cls_t}->c(Ljava/lang/String;){ret_t}\n\n"
+            "    move-result-object v0\n\n"
+            "    return-object v0\n\n"
+            "    :cond_cap_throw\n"
+            "    new-instance v0, Ljava/lang/IllegalArgumentException;\n\n"
+            '    const-string v1, "There is no capability for : 0"\n\n'
+            "    invoke-direct {v0, v1}, Ljava/lang/IllegalArgumentException;-><init>(Ljava/lang/String;)V\n\n"
+            "    throw v0"
+        )
+        new_sc = sc[:m_cap.start(1)] + header + m_cap.group(5) + fallback + m_cap.group(7) + sc[m_cap.end(7):]
+        sm.write_text(new_sc, encoding="utf-8", newline="\n")
+        print(f"  [+] Guarded {sm.name}:c(String) (saved this in {this_reg}, .{dir_kind} {new_n}) to fall back to camera 0")
         break
+    if not cap_found:
+        print("  [!] Note: 'There is no capability for : ' not found in SamsungCamera.apk")
 
     _patch_encoder_color_format(
         dec_dir,
@@ -762,6 +761,46 @@ def patch_wallpaper_res(
     return default_ratio
 
 
+def patch_photo_editor_ai(
+    apk_path: Path,
+    cert_pem: Path,
+    pk8: Path,
+    tools_dir: Path | None = None,
+) -> None:
+    """Fix SIGABRT (St12out_of_range: basic_string) in libPetDetector_v1.camera.samsung.so.
+
+    At 0x3c9b4, find_last_of('.') uses `csinv x2, x8, xzr, ne` which passes npos (-1)
+    to std::string(other, pos, npos) when no '.' is found, aborting PhotoEditor_AIFull.
+    Change it to `csel x2, x8, xzr, ne` so pos defaults to 0 instead of throwing.
+    """
+    print(f"Patching {apk_path.name} (libPetDetector_v1 out_of_range guard)...")
+    target_entry = "lib/arm64-v8a/libPetDetector_v1.camera.samsung.so"
+    old_sig = bytes.fromhex("eb0309aa680108cb7f0109eb02119fda")
+    new_sig = bytes.fromhex("eb0309aa680108cb7f0109eb02119f9a")
+    tmp_out = apk_path.with_suffix(".petpatch.apk")
+    patched = False
+    with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_out, "w") as zout:
+        for info in zin.infolist():
+            data = zin.read(info.filename)
+            if info.filename == target_entry:
+                hits = data.count(old_sig)
+                if hits != 1:
+                    raise RuntimeError(f"Expected 1 hit for libPetDetector_v1 signature, got {hits}")
+                data = data.replace(old_sig, new_sig, 1)
+                patched = True
+            zinfo = zipfile.ZipInfo(info.filename, date_time=info.date_time)
+            zinfo.compress_type = info.compress_type
+            zinfo.external_attr = info.external_attr
+            zout.writestr(zinfo, data)
+    if not patched:
+        tmp_out.unlink(missing_ok=True)
+        raise RuntimeError(f"{target_entry} not found in {apk_path}")
+    shutil.move(str(tmp_out), str(apk_path))
+    _zipalign(apk_path, tools_dir=tools_dir)
+    sign_apk(apk_path, cert_pem, pk8)
+    print(f"  [+] Patched {target_entry} (csinv -> csel) and re-signed {apk_path.name}")
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -796,6 +835,10 @@ def main() -> int:
     fps_ratio = 60.0 / 90.0
     if wallpaper_res.exists():
         fps_ratio = patch_wallpaper_res(wallpaper_res, args.tmp_dir, cert_pem, pk8, tools_dir=args.tools_dir)
+
+    photo_editor_ai = sys_dir / "priv-app" / "PhotoEditor_AIFull" / "PhotoEditor_AIFull.apk"
+    if photo_editor_ai.exists():
+        patch_photo_editor_ai(photo_editor_ai, cert_pem, pk8, tools_dir=args.tools_dir)
 
     targets: list[tuple[str, Path, object, object]] = [
         ("BiometricSetting.apk", sys_dir / "priv-app/BiometricSetting/BiometricSetting.apk", patch_biometric_setting, None),
