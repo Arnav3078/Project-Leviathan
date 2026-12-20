@@ -114,6 +114,8 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
         saiv_rels = (
             "etc/saiv/image_understanding/db/hs_segmenter",
             "etc/saiv/image_understanding/db/fm",
+            "etc/saiv/image_understanding/db/aic_pet_detector",
+            "etc/saiv/image_understanding/db/ai_segmenter",
             "etc/saiv/image_understanding/db/pet_detector",
             "etc/saiv/image_understanding/db/pet_mypetsearch",
             "etc/saiv/image_understanding/db/aig_classifier",
