@@ -1118,6 +1118,7 @@ def patch_services(srv_dir: Path, sig_hex: str) -> None:
     _install_payloads(srv_dir, "services")
     _patch_icd_attest_specs(srv_dir)
     _patch_face_hidl_session_wrapper(srv_dir)
+    _patch_software_privacy_display(srv_dir)
 
     # 1. unlockCeStorage GateKeeperHAT bypass (first_api_level=29 kernel 4.14 compatibility)
     lss = find_smali(srv_dir, "com/android/server/locksettings/LockSettingsService.smali")
@@ -2554,8 +2555,6 @@ def _patch_generated_policy_metadata(fw_dir: Path) -> None:
     print(f"  GeneratedPolicyMetadata: bootstrapped {len(registrars)} policy supplier classes")
 
 
-
-    _patch_software_privacy_display(srv_dir)
 
 def _patch_software_privacy_display(srv_dir: Path) -> None:
     """Emulate Privacy Display & Maximum Privacy Protection in software on M51.
