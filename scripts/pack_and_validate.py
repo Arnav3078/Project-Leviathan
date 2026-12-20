@@ -455,6 +455,15 @@ def pack_erofs_and_super(work_dir: Path, out_dir: Path, tmp_dir: Path) -> tuple[
         print(f"  {pname:10s}: {sz:12,d} B ({sz / (1024**3):.3f} GiB)")
     print(f"  {'TOTAL':10s}: {total_bytes:12,d} B / {SUPER_GROUP_SIZE:12,d} B max ({total_bytes / SUPER_GROUP_SIZE * 100:.1f}%)")
     if total_bytes > SUPER_GROUP_SIZE:
+        for sub in ("product/app", "product/priv-app", "system/system/app", "system/system/priv-app", "vendor/etc/saiv/image_understanding/db"):
+            sd = work_dir / sub
+            if sd.is_dir():
+                rows = []
+                for ch in sd.iterdir():
+                    sz = sum(f.stat().st_size for f in ch.rglob("*") if f.is_file()) if ch.is_dir() else (ch.stat().st_size if ch.is_file() else 0)
+                    rows.append((sz, ch.name))
+                rows.sort(reverse=True)
+                print(f"  [top {sub}] " + ", ".join(f"{n}={s/1048576:.1f}M" for s, n in rows[:8]))
         raise RuntimeError(
             f"Dynamic partition images exceed M51 super group budget by {total_bytes - SUPER_GROUP_SIZE:,d} bytes!"
         )
