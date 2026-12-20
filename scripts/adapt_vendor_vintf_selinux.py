@@ -1230,6 +1230,9 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "debug.performance.tuning": "1",
         "video.accelerate.hw": "1",
         "ro.sys.fw.bg_apps_limit": "32",
+        "ro.config.max_starting_bg": "4",
+        "debug.sf.early_phase_offset_ns": "500000",
+        "debug.sf.early_app_phase_offset_ns": "500000",
         "sys.sysctl.swappiness": "130",
         "ro.slmk.dha_cached_max": "16",
         "ro.slmk.dha_empty_max": "16",
@@ -1305,6 +1308,13 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
     ff_updates = {
         "SEC_FLOATING_FEATURE_AUDIO_CONFIG_RECORDALIVE_LIB_VERSION": "07010",
         "SEC_FLOATING_FEATURE_COMMON_CONFIG_MDNIE_MODE": "62481",
+        "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_WIDE": "0",
+        "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_UW": "50",
+        "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_MACRO": "54",
+        "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_TELE2": "-1",
+        "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_TELE_STANDARD_CROP": "-1",
+        "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_TELE_BINNING": "-1",
+        "SEC_FLOATING_FEATURE_CAMERA_CONFIG_CAMID_BOKEH": "-1",
         "SEC_FLOATING_FEATURE_DVFSAPP_CONFIG_DVFS_POLICY_FILENAME": "dvfs_policy_sm7150_xx",
         "SEC_FLOATING_FEATURE_DVFSAPP_CONFIG_SSRM_POLICY_FILENAME": "siop_m51_sm7150",
         "SEC_FLOATING_FEATURE_BIOAUTH_CONFIG_FINGERPRINT_FEATURE": "google_touch_side,settings=3,navi=1",
@@ -1473,6 +1483,10 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    write /sys/devices/system/cpu/cpu6/cpufreq/scaling_governor schedutil\n"
         "    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq 1804800\n"
         "    write /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq 2208000\n"
+        "    write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/up_rate_limit_us 500\n"
+        "    write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/down_rate_limit_us 20000\n"
+        "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/up_rate_limit_us 500\n"
+        "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/down_rate_limit_us 20000\n"
         "    # Full Adreno 618 GPU performance (no artificial freq cap, responsive boost)\n"
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/governor msm-adreno-tz\n"
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/adrenoboost 2\n"
