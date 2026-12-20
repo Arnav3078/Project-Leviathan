@@ -22,7 +22,7 @@
     "stock_csc": "INS",
     "stock_imei": "357563172596302",
     "kernel_github_repo": "kurtnettle/android_kernel_samsung_sm7150",
-    "kernel_asset_match": "m51.*ksu.*\\.zip$"
+    "kernel_asset_match": "m51-ksu_.*\\.zip$"
   },
   "features": {
     "fingerprint_sensor": "google_touch_side,settings=3,navi=1",
