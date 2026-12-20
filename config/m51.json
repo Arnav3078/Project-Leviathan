@@ -19,7 +19,7 @@
     "base_model": "SM-S948B",
     "base_csc": "EUX",
     "stock_model": "SM-M515F",
-    "stock_csc": "BVO",
+    "stock_csc": "INS",
     "stock_imei": "357563172596302",
     "kernel_github_repo": "kurtnettle/android_kernel_samsung_sm7150",
     "kernel_asset_match": "m51.*ksu.*\\.zip$"
