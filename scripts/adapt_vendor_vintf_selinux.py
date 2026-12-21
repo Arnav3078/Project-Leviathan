@@ -1497,7 +1497,7 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
                     '\n        <path name="rcv" />'
                     '\n        <ctl name="RDAC3_MUX" value="RX1" />'
                     '\n        <ctl name="RX_EAR Mode" value="ON" />'
-                    '\n        <ctl name="RX_RX0 Digital Volume" value="80" />'
+                    '\n        <ctl name="RX_RX0 Digital Volume" value="84" />'
                     '\n        <ctl name="EAR PA Gain" value="G_6_DB" />\n    '
                 )
             else:
@@ -1509,7 +1509,7 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
                     '\n        <ctl name="EAR_RDAC Switch" value="1" />'
                     '\n        <ctl name="RDAC3_MUX" value="RX1" />'
                     '\n        <ctl name="RX_EAR Mode" value="ON" />'
-                    '\n        <ctl name="RX_RX0 Digital Volume" value="80" />\n    '
+                    '\n        <ctl name="RX_RX0 Digital Volume" value="84" />\n    '
                 )
             new_spk_body = spk_body.rstrip() + ear_ctls
             mt = mt[:m_spk.start(2)] + new_spk_body + mt[m_spk.end(2):]
@@ -1536,24 +1536,6 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         mp_file.write_text(mt, encoding="utf-8", newline="\n")
         ET.parse(mp_file)
         print(f"  [+] Enabled Dual/Stereo Speaker in {mp_name} (RDAC3_MUX=RX1, RX_EAR Mode=ON, vol=80, +{added_routes} media routes)")
-
-    # Also expose RX_CDC_DMA_RX_0 on SND_DEVICE_OUT_SPEAKER (media speaker only — calls/VoIP stay stock!)
-    # Without this, the audio HAL only clocks WSA_CDC_DMA_RX_0 and the earpiece stays silent.
-    for api_name in ("audio_platform_info_intcodec.xml", "audio_platform_info_qrd.xml"):
-        api_file = work_dir / "vendor/etc" / api_name
-        if not api_file.exists():
-            continue
-        at = api_file.read_text(encoding="utf-8")
-        new_at, n_api = re.subn(
-            r'(<device name="SND_DEVICE_OUT_SPEAKER"(?:\s+backend="speaker")?\s+interface=")WSA_CDC_DMA_RX_0(")',
-            r'\1WSA_CDC_DMA_RX_0-and-RX_CDC_DMA_RX_0\2',
-            at,
-            count=1,
-        )
-        if n_api == 1:
-            api_file.write_text(new_at, encoding="utf-8", newline="\n")
-            ET.parse(api_file)
-            print(f"  [+] Enabled dual backend interface on SND_DEVICE_OUT_SPEAKER in {api_name}")
 
     # GenUI permissions for SystemUI + AODService Now Brief cards
     sysui_perm = work_dir / "system/system/system_ext/etc/permissions/com.android.systemui.xml"

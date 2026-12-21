@@ -675,72 +675,30 @@ def patch_fota_agent(dec_dir: Path) -> None:
 
 
 def patch_smart_capture(dec_dir: Path) -> None:
-    """Fix Screen Recorder not saving MP4 on Galaxy M51.
+    """Fix Screen Recorder saving on Galaxy M51 at full hardware 60fps.
 
-    M51's legacy OMX.qcom.video.encoder.avc rejects Android 17 GraphicBufferSource
-    frames with queueBuffer error -22 (EINVAL), so MediaMuxer hits
-    trackIndex is invalid and deletes the empty file. Route Screen Recorder's
-    video encoder to c2.android.avc.encoder without affecting Camera encoding.
+    With libgui.so's H2BGraphicBufferProducer::V1_0::queueBuffer (+0x2d -> +0x2e) fixed,
+    hardware OMX.qcom.video.encoder.avc works cleanly at 1080x2400@60fps (vs ~4.95fps on
+    CPU software c2.android.avc.encoder). Keep SmartCapture on stock hardware video/avc
+    and raise MP4Recorder's muxer timeout from 3000ms (0xbb8) -> 12000ms (0x2ee0) so
+    media.codec's 5s ISehCodecSolution waitForService timeout never aborts recording.
     """
-    print("Patching SmartCapture.apk smali (Screen Recorder Codec2 fix)...")
+    print("Patching SmartCapture.apk smali (Screen Recorder HW 60fps + 12s muxer timeout)...")
     patched = 0
     for sm in dec_dir.rglob("MP4Recorder.smali"):
         sc = sm.read_text(encoding="utf-8", errors="ignore")
-        new_sc, n = re.subn(
-            r'(const-string\s+([vp]\d+),\s*"video/avc"\s+.*?)'
-            r'invoke-static\s+\{\2\},\s*Landroid/media/MediaCodec;->createEncoderByType\(Ljava/lang/String;\)Landroid/media/MediaCodec;',
-            lambda m: (
-                m.group(1).replace(
-                    f'const-string {m.group(2)}, "video/avc"',
-                    f'const-string {m.group(2)}, "c2.android.avc.encoder"',
-                )
-                + f'invoke-static {{{m.group(2)}}}, Landroid/media/MediaCodec;->createByCodecName(Ljava/lang/String;)Landroid/media/MediaCodec;'
-            ),
-            sc,
-            flags=re.S,
-        )
-        # Also skip forced AVCMainProfileLevel4 (Level 4 rejects 1080x2400@60fps on c2.android.avc.encoder)
-        new_sc, n_lvl = re.subn(
-            r'(const-string [vp]\d+, "initVideoCodec : apply AVCMainProfileLevel4".*?)(const-string [vp]\d+, "profile"\s+invoke-virtual \{[^}]+\}, Landroid/media/MediaFormat;->setInteger\(Ljava/lang/String;I\)V\s+iget-object [vp]\d+, [vp]\d+, [^\n]+\s+const-string [vp]\d+, "level"\s+invoke-virtual \{[^}]+\}, Landroid/media/MediaFormat;->setInteger\(Ljava/lang/String;I\)V)',
-            r"\1# Skipped forced AVCMainProfileLevel4 for Codec2 compatibility",
-            new_sc,
-            flags=re.S,
-        )
-        # Bump muxer timeout 3000ms (0xbb8) -> 12000ms (0x2ee0) so media.codec's 5s
-        # ISehCodecSolution waitForService timeout doesn't abort recording 8ms before frame 0.
         new_sc, n_to = re.subn(
             r'(const-wide/16\s+([vp]\d+),\s*)0xbb8(\s+invoke-virtual\s+\{[^}]+,\s*\2\s*,\s*[vp]\d+\},\s*Landroid/os/Handler;->postDelayed\(Ljava/lang/Runnable;J\)Z.*?start muxer timeout checker)',
             r'\g<1>0x2ee0\3',
-            new_sc,
+            sc,
             flags=re.S,
         )
         if n_to > 0:
-            print(f"  [+] Raised {sm.name} muxer timeout 3000ms -> 12000ms ({n_to} site(s))")
-        if n_lvl > 0:
-            print(f"  [+] Removed forced AVCMainProfileLevel4 cap in {sm.name} ({n_lvl} site(s))")
-        if n > 0 or n_to > 0 or n_lvl > 0:
             sm.write_text(new_sc, encoding="utf-8", newline="\n")
-            patched += n
-            print(f"  [+] Routed {sm.name} video encoder to c2.android.avc.encoder ({n} site(s))")
+            patched += n_to
+            print(f"  [+] Raised {sm.name} muxer timeout 3000ms -> 12000ms ({n_to} site(s))")
     if patched == 0:
-        for sm in dec_dir.rglob("*.smali"):
-            if "screenrecorder" not in str(sm).lower():
-                continue
-            sc = sm.read_text(encoding="utf-8", errors="ignore")
-            if "createEncoderByType" not in sc or '"video/avc"' not in sc:
-                continue
-            new_sc, n = re.subn(
-                r'invoke-static\s+\{([vp]\d+)\},\s*Landroid/media/MediaCodec;->createEncoderByType\(Ljava/lang/String;\)Landroid/media/MediaCodec;',
-                r'const-string \1, "c2.android.avc.encoder"\n\n    invoke-static {\1}, Landroid/media/MediaCodec;->createByCodecName(Ljava/lang/String;)Landroid/media/MediaCodec;',
-                sc,
-            )
-            if n > 0:
-                sm.write_text(new_sc, encoding="utf-8", newline="\n")
-                patched += n
-                print(f"  [+] Fallback routed {sm.name} to c2.android.avc.encoder ({n} site(s))")
-    if patched == 0:
-        print("  [!] Note: SmartCapture MP4Recorder createEncoderByType not matched")
-
+        print("  [!] Note: SmartCapture MP4Recorder muxer timeout not matched")
 
 def patch_motion_photo(dec_dir: Path) -> None:
     print("Patching MotionPhoto.apk smali...")
