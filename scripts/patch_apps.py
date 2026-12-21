@@ -998,16 +998,64 @@ def patch_photo_editor_ai(
     pk8: Path,
     tools_dir: Path | None = None,
 ) -> None:
-    """Fix SIGABRT (St12out_of_range: basic_string) in libPetDetector_v1.camera.samsung.so.
+    """Fix PhotoEditor_AIFull native crashes on M51:
 
-    At 0x3c9b4, find_last_of('.') uses `csinv x2, x8, xzr, ne` which passes npos (-1)
-    to std::string(other, pos, npos) when no '.' is found, aborting PhotoEditor_AIFull.
-    Change it to `csel x2, x8, xzr, ne` so pos defaults to 0 instead of throwing.
+    1. SIGABRT (St12out_of_range: basic_string) in libPetDetector_v1.camera.samsung.so:
+       At 0x3c9b4, find_last_of('.') uses `csinv x2, x8, xzr, ne` which passes npos (-1)
+       to std::string(other, pos, npos) when no '.' is found. Change to `csel x2, x8, xzr, ne`.
+    2. SIGSEGV (__memset_aarch64) in libsrib_CNNInterface.camera.samsung.so via
+       LVMUtilityInterface.IsHumanSeg([BII)Z after AI Eraser / Move object selection:
+       IsHumanSeg reads /system/cameradata/portrait_data/single_bokeh_feature.json and tries
+       to open 02-21_Portrait_Segmentation_v0.1.3_sm8850.dlc on SNAP NPU (COMPUTE_DSP),
+       fails with openSnap error = 1 (binder 0x0), then memsets unallocated buffers.
+       Force IsHumanSeg([BII)Z to return false cleanly.
     """
-    print(f"Patching {apk_path.name} (libPetDetector_v1 out_of_range guard)...")
+    print(f"Patching {apk_path.name} (libPetDetector_v1 guard + LVMUtilityInterface.IsHumanSeg)...")
     target_entry = "lib/arm64-v8a/libPetDetector_v1.camera.samsung.so"
     old_sig = bytes.fromhex("eb0309aa680108cb7f0109eb02119fda")
     new_sig = bytes.fromhex("eb0309aa680108cb7f0109eb02119f9a")
+
+    # Find and patch the single DEX containing LVMUtilityInterface.IsHumanSeg([BII)Z
+    baksmali_bin = shutil.which("baksmali")
+    smali_bin = shutil.which("smali")
+    if not baksmali_bin or not smali_bin:
+        raise FileNotFoundError("baksmali/smali not found in PATH")
+    patched_dex_name: str | None = None
+    patched_dex_bytes: bytes | None = None
+    with tempfile.TemporaryDirectory(prefix="pe_lvm_") as td_s:
+        td = Path(td_s)
+        with zipfile.ZipFile(apk_path, "r") as zin:
+            for n in sorted(zin.namelist()):
+                if not re.fullmatch(r"classes\d*\.dex", n):
+                    continue
+                d = zin.read(n)
+                if b"LVMUtilityInterface" in d and b"IsHumanSeg" in d:
+                    dex_in = td / n
+                    dex_out = td / f"out_{n}"
+                    sm_dir = td / f"sm_{n}"
+                    dex_in.write_bytes(d)
+                    subprocess.run([baksmali_bin, "d", str(dex_in), "-o", str(sm_dir)], check=True)
+                    lvm_sm = sm_dir / "com/samsung/android/visual/lvmutility/LVMUtilityInterface.smali"
+                    if not lvm_sm.exists():
+                        continue
+                    txt = lvm_sm.read_text(encoding="utf-8")
+                    if "IsHumanSeg([BII)Z" not in txt:
+                        continue
+                    txt, replaced = replace_method_body(
+                        txt,
+                        "IsHumanSeg([BII)Z",
+                        "    .registers 4\n\n    const/4 v0, 0x0\n\n    return v0",
+                    )
+                    if not replaced:
+                        raise RuntimeError("Failed to patch LVMUtilityInterface.IsHumanSeg([BII)Z")
+                    lvm_sm.write_text(txt, encoding="utf-8", newline="\n")
+                    subprocess.run([smali_bin, "a", str(sm_dir), "-o", str(dex_out)], check=True)
+                    patched_dex_name = n
+                    patched_dex_bytes = dex_out.read_bytes()
+                    break
+    if not patched_dex_name or patched_dex_bytes is None:
+        raise RuntimeError(f"LVMUtilityInterface.IsHumanSeg([BII)Z not found in {apk_path}")
+
     tmp_out = apk_path.with_suffix(".petpatch.apk")
     patched = False
     with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_out, "w") as zout:
@@ -1019,6 +1067,8 @@ def patch_photo_editor_ai(
                     raise RuntimeError(f"Expected 1 hit for libPetDetector_v1 signature, got {hits}")
                 data = data.replace(old_sig, new_sig, 1)
                 patched = True
+            elif info.filename == patched_dex_name:
+                data = patched_dex_bytes
             zinfo = zipfile.ZipInfo(info.filename, date_time=info.date_time)
             zinfo.compress_type = info.compress_type
             zinfo.external_attr = info.external_attr
@@ -1029,7 +1079,7 @@ def patch_photo_editor_ai(
     shutil.move(str(tmp_out), str(apk_path))
     _zipalign(apk_path, tools_dir=tools_dir)
     sign_apk(apk_path, cert_pem, pk8)
-    print(f"  [+] Patched {target_entry} (csinv -> csel) and re-signed {apk_path.name}")
+    print(f"  [+] Patched {target_entry} (csinv -> csel) + {patched_dex_name} IsHumanSeg()->false and re-signed {apk_path.name}")
 
 
 # ---------------------------------------------------------------------------
@@ -1096,6 +1146,9 @@ def main() -> int:
 
     for name, apk_path, smali_fn, post_zip_fn in targets:
         if not apk_path.exists():
+            if name == "KmxService.apk":
+                print(f"  [~] Skipping removed {name}")
+                continue
             raise FileNotFoundError(f"Missing target APK: {apk_path}")
         dec = args.tmp_dir / "dec_apps" / name
         use_no_res = name != "SecSettings.apk"
