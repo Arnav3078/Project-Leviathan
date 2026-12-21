@@ -950,6 +950,101 @@ def patch_libgui(system_dir: Path) -> None:
         lib32.write_bytes(bytes(b))
         print("  [+] lib/libgui.so: fixed V1_0 H2BGraphicBufferProducer::queueBuffer (+0x2d -> +0x2e, 5 sites)")
 
+    _patch_libgui_conversion(system_dir)
+
+
+def _patch_libgui_conversion(system_dir: Path) -> None:
+    """Fix Android 17 conversion::{getFlattenedSize,flatten,unflatten,convertTo} for V1_0::QueueBufferInput.
+
+    Android 17 QueueBufferInput::flatten/unflatten expects 2 bytes (+0x2c getFrameTimestamps
+    and +0x2d extra bool) before Fence::unflatten (min 0x32, total 0x3e + 16*N).
+    While H2BGraphicBufferProducer (cameraserver -> HIDL) was fixed above, the reverse path
+    used by libmediandk.so (AImageReader in face@3.0-service) calls
+    android::conversion::convertTo(QueueBufferInput*, V1_0::QueueBufferInput const&), which
+    flattens only 1 byte (+0x2d instead of +0x2e) via conversion::flatten() and passes it to
+    QueueBufferInput::unflatten(). That shifts Fence::numFds by 1 byte, returns false, and
+    makes libmediandk.so return BAD_VALUE (-22) on every Face Unlock camera frame.
+    """
+    lib64 = system_dir / "system/lib64/libgui.so"
+    if lib64.exists():
+        b = bytearray(lib64.read_bytes())
+        reps64 = (
+            ("getFlattenedSize #0x3d->#0x3e",
+             bytes.fromhex("084840b9" "08ed7cd3" "00f50091" "c0035fd6"), 8, bytes.fromhex("00f90091")),
+            ("flatten size #0x3d->#0x3e",
+             bytes.fromhex("084840b9" "690040f9" "08ed7cd3" "08f50091" "3f0108eb"), 12, bytes.fromhex("08f90091")),
+            ("unflatten cmp #0x31->#0x32",
+             bytes.fromhex("680040f9" "1fc500f1" "e2000054" "60018012"), 4, bytes.fromhex("1fc900f1")),
+            ("unflatten skip +2",
+             bytes.fromhex("00c00091" "480040f9" "08050091" "480000f9" "680040f9" "080500d1" "680000f9"), 8, bytes.fromhex("08090091")),
+            ("unflatten skip -2",
+             bytes.fromhex("00c00091" "480040f9" "08090091" "480000f9" "680040f9" "080500d1" "680000f9"), 20, bytes.fromhex("080900d1")),
+            ("convertTo alloc #0x3d->#0x3e",
+             bytes.fromhex("08ed7cd3" "16f50091" "e00316aa"), 4, bytes.fromhex("16f90091")),
+        )
+        for label, sig, off, repl in reps64:
+            idx = b.find(sig)
+            if idx == -1 or b.find(sig, idx + 1) != -1:
+                raise RuntimeError(f"libgui.so (arm64): conversion signature not unique for {label}")
+            b[idx + off:idx + off + len(repl)] = repl
+
+        # Inline conversion::flatten tail (0x14e040..0x14e070, 48 bytes):
+        # write transform (4) + stickyTransform (4) + getFrameTimestamps (1) + 0x00 (1) = 10 bytes.
+        p0 = bytes.fromhex("a2920091" "e00314aa" "e10313aa")  # add x2,x21,#0x24; mov x0,x20; mov x1,x19
+        p1 = bytes.fromhex("a2a20091" "e00314aa" "e10313aa")  # add x2,x21,#0x28; mov x0,x20; mov x1,x19
+        p2 = bytes.fromhex("a2420191" "e00314aa" "e10313aa")  # add x2,x21,#0x50; mov x0,x20; mov x1,x19
+        hits = []
+        pos = 0
+        while True:
+            i = b.find(p0, pos)
+            if i == -1:
+                break
+            if b[i + 16:i + 28] == p1 and b[i + 32:i + 44] == p2:
+                hits.append(i)
+            pos = i + 4
+        if len(hits) != 1:
+            raise RuntimeError(f"libgui.so (arm64): conversion::flatten inline site count={len(hits)} (expected 1)")
+        fi = hits[0]
+        # ldr x8,[x20]; ldp w9,w10,[x21,#0x24]; str w9,[x8]; str w10,[x8,#4];
+        # ldrb w9,[x21,#0x50]; strh w9,[x8,#8]; add x8,x8,#0xa; str x8,[x20];
+        # ldr x8,[x19]; sub x8,x8,#0xa; str x8,[x19]; nop
+        inline64 = bytes.fromhex(
+            "880240f9" "a9aa4429" "090100b9" "0a0500b9"
+            "a9424139" "09110079" "08290091" "880200f9"
+            "680240f9" "082900d1" "680200f9" "1f2003d5"
+        )
+        assert len(inline64) == 48
+        b[fi:fi + 48] = inline64
+        lib64.write_bytes(bytes(b))
+        print(f"  [+] lib64/libgui.so: fixed V1_0 conversion::{{getFlattenedSize,flatten,unflatten,convertTo}} (+0x2d -> +0x2e, inline @ 0x{fi:x})")
+
+    lib32 = system_dir / "system/lib/libgui.so"
+    if lib32.exists():
+        b = bytearray(lib32.read_bytes())
+        reps32 = (
+            ("getFlattenedSize #0x3e",
+             bytes.fromhex("806c" "3d21" "01eb0010" "7047"), 2, bytes.fromhex("3e21")),
+            ("flatten size #0x3e",
+             bytes.fromhex("3d21" "d0f800a0" "daf80000" "0690" "b06c" "1a68" "01eb0010"), 0, bytes.fromhex("3e21")),
+            ("flatten strh +2/-2",
+             bytes.fromhex("2868" "96f85010" "0170" "2868" "0130" "2860" "1868" "0138" "1860"), 6,
+             bytes.fromhex("0180" "2868" "0230" "2860" "1868" "0238" "1860")),
+            ("unflatten cmp #0x32",
+             bytes.fromhex("1868" "3128" "02d2" "6ff00b00"), 2, bytes.fromhex("3228")),
+            ("unflatten skip +2/-2",
+             bytes.fromhex("2868" "0078" "86f85000" "2868" "0130" "2860" "2068" "0138" "2060"), 10,
+             bytes.fromhex("0230" "2860" "2068" "0238" "2060")),
+            ("convertTo alloc #0x3e",
+             bytes.fromhex("0c46" "3d22" "7844" "d0f800a0"), 2, bytes.fromhex("3e22")),
+        )
+        for label, sig, off, repl in reps32:
+            idx = b.find(sig)
+            if idx == -1 or b.find(sig, idx + 1) != -1:
+                raise RuntimeError(f"libgui.so (arm32): conversion signature not unique for {label}")
+            b[idx + off:idx + off + len(repl)] = repl
+        lib32.write_bytes(bytes(b))
+        print("  [+] lib/libgui.so: fixed V1_0 conversion::{getFlattenedSize,flatten,unflatten,convertTo} (+0x2d -> +0x2e, 6 sites)")
+
 
 def patch_codecsolution_helper(vendor_dir: Path) -> None:
     """Disable vendor libcodecsolutionhelper_vendor.so IPC lookup.
