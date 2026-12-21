@@ -1537,6 +1537,24 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         ET.parse(mp_file)
         print(f"  [+] Enabled Dual/Stereo Speaker in {mp_name} (RDAC3_MUX=RX1, RX_EAR Mode=ON, vol=80, +{added_routes} media routes)")
 
+    # Also expose RX_CDC_DMA_RX_0 on SND_DEVICE_OUT_SPEAKER (media speaker only — calls/VoIP stay stock!)
+    # Without this, the audio HAL only clocks WSA_CDC_DMA_RX_0 and the earpiece stays silent.
+    for api_name in ("audio_platform_info_intcodec.xml", "audio_platform_info_qrd.xml"):
+        api_file = work_dir / "vendor/etc" / api_name
+        if not api_file.exists():
+            continue
+        at = api_file.read_text(encoding="utf-8")
+        new_at, n_api = re.subn(
+            r'(<device name="SND_DEVICE_OUT_SPEAKER"(?:\s+backend="speaker")?\s+interface=")WSA_CDC_DMA_RX_0(")',
+            r'\1WSA_CDC_DMA_RX_0-and-RX_CDC_DMA_RX_0\2',
+            at,
+            count=1,
+        )
+        if n_api == 1:
+            api_file.write_text(new_at, encoding="utf-8", newline="\n")
+            ET.parse(api_file)
+            print(f"  [+] Enabled dual backend interface on SND_DEVICE_OUT_SPEAKER in {api_name}")
+
     # GenUI permissions for SystemUI + AODService Now Brief cards
     sysui_perm = work_dir / "system/system/system_ext/etc/permissions/com.android.systemui.xml"
     if sysui_perm.exists():
@@ -1602,10 +1620,10 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
     perf_rc.write_text(
         "on property:sys.boot_completed=1\n"
         "    # Reduce kswapd0 CPU thrash and keep filesystem metadata cached\n"
-        "    write /proc/sys/vm/swappiness 130\n"
-        "    write /proc/sys/vm/vfs_cache_pressure 80\n"
+        "    write /proc/sys/vm/swappiness 60\n"
+        "    write /proc/sys/vm/vfs_cache_pressure 50\n"
         "    write /proc/sys/vm/dirty_ratio 15\n"
-        "    write /proc/sys/vm/watermark_scale_factor 50\n"
+        "    write /proc/sys/vm/watermark_scale_factor 10\n"
         "    write /proc/sys/vm/dirty_background_ratio 5\n"
         "    # Larger I/O read-ahead buffer for snappier app & One UI loading\n"
         "    write /sys/block/sda/queue/read_ahead_kb 1024\n"
@@ -1632,6 +1650,7 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    stop traced_probes\n"
         "on early-boot\n"
         "    setprop persist.traced.enable 0\n"
+        "    setprop secmm.codecsolution.ready 0\n"
         "    setprop debug.perfmond.default.perfetto 0\n"
         "on property:init.svc.traced=running\n"
         "    stop traced\n"

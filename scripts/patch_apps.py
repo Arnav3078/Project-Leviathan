@@ -578,6 +578,25 @@ def patch_samsung_camera(dec_dir: Path) -> None:
             print(f"  [+] Guarded {sm.name}:b(IZ) FrontCameraIdList lookup to fall back to FRONT")
         break
 
+    # Guard null cb.d0 listener in ue/j.smali:S(Lcb/h0;Lcb/d0;)V (Portrait mode crash)
+    for sm in dec_dir.rglob("j.smali"):
+        if sm.parent.name != "ue":
+            continue
+        sc = sm.read_text(encoding="utf-8", errors="ignore")
+        pat_d0 = r"(invoke-interface \{([vp]\d+), ([vp]\d+), \3, ([vp]\d+)\}, Lcb/d0;->c0\(IILcb/h0;\)V)"
+        m_d0 = re.search(pat_d0, sc)
+        if m_d0 and ":cond_d0_null" not in sc:
+            reg_d0 = m_d0.group(2)
+            rep_d0 = (
+                f"if-eqz {reg_d0}, :cond_d0_null\n\n"
+                f"    {m_d0.group(1)}\n\n"
+                "    :cond_d0_null\n"
+            )
+            sc = sc[:m_d0.start(1)] + rep_d0 + sc[m_d0.end(1):]
+            sm.write_text(sc, encoding="utf-8", newline="\n")
+            print(f"  [+] Guarded {sm.name}:S() against null cb.d0 listener (Portrait crash)")
+        break
+
     _patch_encoder_color_format(
         dec_dir,
         "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",
@@ -687,9 +706,19 @@ def patch_smart_capture(dec_dir: Path) -> None:
             new_sc,
             flags=re.S,
         )
+        # Bump muxer timeout 3000ms (0xbb8) -> 12000ms (0x2ee0) so media.codec's 5s
+        # ISehCodecSolution waitForService timeout doesn't abort recording 8ms before frame 0.
+        new_sc, n_to = re.subn(
+            r'(const-wide/16\s+([vp]\d+),\s*)0xbb8(\s+invoke-virtual\s+\{[^}]+,\s*\2\s*,\s*[vp]\d+\},\s*Landroid/os/Handler;->postDelayed\(Ljava/lang/Runnable;J\)Z.*?start muxer timeout checker)',
+            r'\g<1>0x2ee0\3',
+            new_sc,
+            flags=re.S,
+        )
+        if n_to > 0:
+            print(f"  [+] Raised {sm.name} muxer timeout 3000ms -> 12000ms ({n_to} site(s))")
         if n_lvl > 0:
             print(f"  [+] Removed forced AVCMainProfileLevel4 cap in {sm.name} ({n_lvl} site(s))")
-        if n > 0:
+        if n > 0 or n_to > 0 or n_lvl > 0:
             sm.write_text(new_sc, encoding="utf-8", newline="\n")
             patched += n
             print(f"  [+] Routed {sm.name} video encoder to c2.android.avc.encoder ({n} site(s))")
