@@ -51,16 +51,20 @@ def _set_prop(prop_file: Path, key: str, value: str | None) -> None:
     prop_file.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 
 
-def _set_floating_feature(xml_path: Path, tag: str, value: str) -> None:
+def _set_floating_feature(xml_path: Path, tag: str, value: str | None) -> None:
     if not xml_path.exists():
         return
     txt = xml_path.read_text(encoding="utf-8")
-    pat = re.compile(rf"<{re.escape(tag)}>.*?</{re.escape(tag)}>", re.DOTALL)
-    rep = f"<{tag}>{value}</{tag}>"
-    if pat.search(txt):
-        txt = pat.sub(rep, txt, count=1)
+    if value is None:
+        pat = re.compile(rf"[ \t]*<{re.escape(tag)}>.*?</{re.escape(tag)}>\s*\n?", re.DOTALL)
+        txt = pat.sub("", txt)
     else:
-        txt = txt.replace("</SecFloatingFeatureSet>", f"    {rep}\n</SecFloatingFeatureSet>")
+        pat = re.compile(rf"<{re.escape(tag)}>.*?</{re.escape(tag)}>", re.DOTALL)
+        rep = f"<{tag}>{value}</{tag}>"
+        if pat.search(txt):
+            txt = pat.sub(rep, txt, count=1)
+        else:
+            txt = txt.replace("</SecFloatingFeatureSet>", f"    {rep}\n</SecFloatingFeatureSet>")
     xml_path.write_text(txt, encoding="utf-8", newline="\n")
 
 
@@ -1130,7 +1134,9 @@ def apply_dfe_erofs_fstab_and_init(work_dir: Path, m51_sys_dir: Path) -> None:
             "    chown system system /dev/stune/camera-daemon/tasks\n"
             "    chown system system /dev/stune/camera-daemon/cgroup.procs\n"
             "    chmod 0664 /dev/stune/camera-daemon/tasks\n"
-            "    chmod 0664 /dev/stune/camera-daemon/cgroup.procs\n\n"
+            "    chmod 0664 /dev/stune/camera-daemon/cgroup.procs\n"
+            "    write /dev/stune/camera-daemon/schedtune.boost 15\n"
+            "    write /dev/stune/camera-daemon/schedtune.prefer_idle 1\n\n"
             "    mkdir /dev/stune/nnapi-hal\n"
             "    chown system system /dev/stune/nnapi-hal\n"
             "    chown system system /dev/stune/nnapi-hal/tasks\n"
@@ -1413,6 +1419,10 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_3D_SURFACE_TRANSITION_FLAG": "TRUE",
         "SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_CAPTURED_BLUR": "TRUE",
         "SEC_FLOATING_FEATURE_GRAPHICS_SUPPORT_PARTIAL_BLUR": "TRUE",
+        # Remove foundational_segmentation (broken SNPE 2.46 NPU lib) so stock PhotoEditor_AIFull
+        # switches cleanly to AILassoWrapper + AIEraserReleaseOnStopWrapper using the bundled
+        # CPU/GPU TFLite models in /system/etc/objectremoval/db/ (matches UN1CA M51).
+        "SEC_FLOATING_FEATURE_VIDEO_CONFIG_VIDEO_CLIPPING_MODE": None,
     }
     for ff in (work_dir / "system/system/etc/floating_feature.xml", work_dir / "vendor/etc/floating_feature.xml"):
         if not ff.exists():
@@ -1446,7 +1456,8 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
                     shutil.copy2(cand, dst)
                     break
 
-    # Codecs: remove legacy OMX AVC + patch c2 seccomp policy
+    # Codecs: remove legacy OMX AVC, bump encoder input buffer pool (11 -> 16) for 4K30 stability,
+    # and patch c2 seccomp policy
     for mf in (work_dir / "vendor/etc").glob("media_codecs*.xml"):
         txt = mf.read_text(encoding="utf-8")
         new_txt = re.sub(
@@ -1454,6 +1465,11 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
             "",
             txt,
             flags=re.DOTALL,
+        )
+        new_txt = re.sub(
+            r'(<Setting\s+name="max-video-encoder-input-buffers"\s+value=")11(")',
+            r'\g<1>16\2',
+            new_txt,
         )
         if new_txt != txt:
             mf.write_text(new_txt, encoding="utf-8", newline="\n")
@@ -1630,6 +1646,9 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/governor msm-adreno-tz\n"
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/adrenoboost 2\n"
         "    write /sys/class/kgsl/kgsl-3d0/force_clk_on 0\n"
+        "    # Keep camera-daemon/encoder responsive during 4K30 recording\n"
+        "    write /dev/stune/camera-daemon/schedtune.boost 15\n"
+        "    write /dev/stune/camera-daemon/schedtune.prefer_idle 1\n"
         "    # Stop userspace thermal-engine throttling (kernel critical shutdown stays active)\n"
         "    stop thermal-engine\n"
         "    # Stop crashing perfetto traced daemon loop (was respawning 25x/sec and burning CPU)\n"
@@ -1652,12 +1671,15 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
     )
     print("  [+] Installed /system/etc/init/leviathan_perf.rc for CPU/GPU/IO/VM tuning")
 
-    # Remove only crashing non-M51 SoC shims (sbauth if missing in M51 + QCC telemetry)
+    # Remove only crashing non-M51 SoC shims (sbauth if missing in M51, fabric_crypto without Fkeymaster HAL, + QCC telemetry)
     if not (m51_sys_dir / "system/bin/sbauth").exists():
         (work_dir / "system/system/bin/sbauth").unlink(missing_ok=True)
         (work_dir / "system/system/etc/init/sbauth.rc").unlink(missing_ok=True)
 
     for rel in (
+        "system/system/bin/fabric_crypto",
+        "system/system/etc/init/fabric_crypto.rc",
+        "system/system/etc/vintf/manifest/fabric_crypto_manifest.xml",
         "system/system/system_ext/app/QCC",
         "system/system/system_ext/bin/qccsyshal@1.2-service",
         "system/system/system_ext/bin/qccsyshal_aidl-service",
