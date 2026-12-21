@@ -951,6 +951,38 @@ def patch_libgui(system_dir: Path) -> None:
         print("  [+] lib/libgui.so: fixed V1_0 H2BGraphicBufferProducer::queueBuffer (+0x2d -> +0x2e, 5 sites)")
 
 
+def patch_codecsolution_helper(vendor_dir: Path) -> None:
+    """Disable vendor libcodecsolutionhelper_vendor.so IPC lookup.
+
+    32-bit Android 12 media.codec calls waitForService('vendor.samsung.frameworks.
+    codecsolution.ISehCodecSolution/default') once secmm.codecsolution.ready == '1',
+    hits a Parcel object-list mismatch against Android 17 servicemanager, and stalls
+    every Video / Screen Recording start for 5.006s before returning NULL.
+    Renaming the checked property key (exact same length) makes getService() return
+    NULL in 0 ms, matching libhdrsolutionhelper.so's property_get(..., "0") != '1' path.
+    """
+    old_prop = b"secmm.codecsolution.ready\x00"
+    new_prop = b"secmm.codecsolution.off__\x00"
+    assert len(old_prop) == len(new_prop)
+    patched = 0
+    for rel in ("lib/libcodecsolutionhelper_vendor.so", "lib64/libcodecsolutionhelper_vendor.so"):
+        so = vendor_dir / rel
+        if not so.exists():
+            continue
+        raw = so.read_bytes()
+        if old_prop in raw:
+            so.write_bytes(raw.replace(old_prop, new_prop))
+            print(f"  [+] {rel}: disabled secmm.codecsolution.ready lookup (eliminates 5s encode stall)")
+            patched += 1
+        elif new_prop in raw:
+            print(f"  [=] {rel}: secmm.codecsolution.ready already patched")
+            patched += 1
+        else:
+            print(f"  [!] {rel}: secmm.codecsolution.ready string not found")
+    if patched == 0:
+        print("  [!] Note: no libcodecsolutionhelper_vendor.so patched")
+
+
 def patch_native(work_dir: Path) -> None:
     system_dir = work_dir / "system"
     vendor_dir = work_dir / "vendor"
@@ -962,6 +994,7 @@ def patch_native(work_dir: Path) -> None:
     patch_surfaceflinger(system_dir)
     patch_libmeminfo(system_dir)
     patch_libstagefright(system_dir, vendor_dir)
+    patch_codecsolution_helper(vendor_dir)
     patch_libgui(system_dir)
     patch_libprocessgroup_setup(system_dir)
     patch_netbpfload(system_dir)

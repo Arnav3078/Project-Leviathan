@@ -56,10 +56,18 @@ def download_m51_stock(cfg: dict, out_dir: Path) -> Path:
     ).strip()
     print(f"Latest stock firmware for {model}/{csc}: {ver}")
 
-    subprocess.run(
-        [samloader_bin, "-m", model, "-r", csc, "-i", imei, "download", "-v", ver, "-O", str(m51_dir)],
-        check=True,
-    )
+    import time
+    for attempt in range(1, 5):
+        res = subprocess.run(
+            [samloader_bin, "-m", model, "-r", csc, "-i", imei, "download", "-v", ver, "-O", str(m51_dir)],
+        )
+        if res.returncode == 0:
+            break
+        if attempt == 4:
+            raise subprocess.CalledProcessError(res.returncode, res.args)
+        wait_s = attempt * 15
+        print(f"samloader download failed (attempt {attempt}/4, rc={res.returncode}); retrying in {wait_s}s...")
+        time.sleep(wait_s)
     # Handle both forks: ananjaser1211/samloader decrypts .enc4 -> .zip automatically;
     # other forks leave .enc4/.enc2 requiring explicit decrypt.
     zips = sorted(m51_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)

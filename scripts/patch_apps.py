@@ -632,6 +632,22 @@ def patch_samsung_camera(dec_dir: Path) -> None:
         db_path.write_text(db_txt, encoding="utf-8", newline="\n")
         print("  [+] Added DualBokehPhotoMaker.prepareFirstPicStreamConfig null-size fallback (Portrait freeze fix)")
 
+    # Fix post-capture crash (e.g. MfHdrDummyNode IllegalStateException on PostProcessThread):
+    # Dummy nodes already return input buffers unchanged and log a warning in dummyInitialize().
+    # Throwing IllegalStateException crashes Camera whenever VENDOR_LIB_INFO lacks an optional node.
+    node_path = find_smali(dec_dir, "com/samsung/android/camera/core2/node/Node.smali")
+    node_txt = node_path.read_text(encoding="utf-8")
+    m_di = re.search(
+        r"(\.method public dummyInitialize\(\)V.*?)(throw [vp]\d+)(\s+\.end method)",
+        node_txt,
+        re.S,
+    )
+    if not m_di:
+        raise RuntimeError("dummyInitialize() throw not found in Node.smali")
+    node_txt = node_txt[:m_di.start(2)] + "return-void" + node_txt[m_di.end(2):]
+    node_path.write_text(node_txt, encoding="utf-8", newline="\n")
+    print("  [+] Patched Node.dummyInitialize() to return-void instead of crashing on missing VENDOR_LIB_INFO nodes")
+
     _patch_encoder_color_format(
         dec_dir,
         "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",

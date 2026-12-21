@@ -1634,6 +1634,8 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    setprop persist.traced.enable 0\n"
         "    setprop secmm.codecsolution.ready 0\n"
         "    setprop debug.perfmond.default.perfetto 0\n"
+        "on property:secmm.codecsolution.ready=1\n"
+        "    setprop secmm.codecsolution.ready 0\n"
         "on property:init.svc.traced=running\n"
         "    stop traced\n"
         "on property:init.svc.traced_probes=running\n"
