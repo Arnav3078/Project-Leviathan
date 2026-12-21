@@ -213,7 +213,7 @@
 
     move-result v0
 
-    if-eqz v0, :cond_1
+    if-nez v0, :cond_1
 
     const-string v0, "Key attestation blocking is disabled because a keybox is defined to spoof"
 

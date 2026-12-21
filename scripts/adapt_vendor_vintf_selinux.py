@@ -1471,32 +1471,61 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
 
     # Enable safe Dual / Stereo Speaker on Galaxy M51 media playback (bottom WSA speaker + top RX earpiece).
     # Leaves <path name="spk"/> (used by call-speaker / voip / wifi-call-speaker) and <path name="handset"/>
-    # completely stock so calls stay clear with zero echo, and keeps earpiece gain conservative (vol 76).
-    mp_idp = work_dir / "vendor/etc/mixer_paths_idp.xml"
-    if mp_idp.exists():
-        mt = mp_idp.read_text(encoding="utf-8")
-        # 2a. Add earpiece receiver path (safe volume 76, stock G_6_DB enum) to <path name="speaker">
-        spk_pat = r'(<path name="speaker">\s*<path name="spk"\s*/>\s*)(</path>)'
-        if re.search(spk_pat, mt) and 'name="RX_RX0 Digital Volume"' not in re.search(r'<path name="speaker">.*?</path>', mt, re.S).group(0):
-            mt = re.sub(
-                spk_pat,
-                r'\1<path name="rcv" />\n        <ctl name="RX_RX0 Digital Volume" value="76" />\n        <ctl name="EAR PA Gain" value="G_6_DB" />\n    \2',
-                mt,
-                count=1,
-            )
-        # 2b. Mirror media playback MultiMedia mixers from WSA_CDC_DMA_RX_0 -> RX_CDC_DMA_RX_0
-        # (excludes audio-playback-voip speaker so VoIP calls stay single-speaker/echo-free)
-        mm_routes = (
-            ("deep-buffer-playback speaker", "MultiMedia1"),
-            ("primary-playback speaker", "MultiMedia11"),
-            ("low-latency-playback speaker", "MultiMedia5"),
-            ("audio-ull-playback speaker", "MultiMedia8"),
-            ("compress-offload-playback speaker", "MultiMedia4"),
-            ("compress-offload-playback2 speaker", "MultiMedia7"),
-            ("mmap-playback speaker", "MultiMedia16"),
-        )
+    # completely stock so calls stay clear with zero echo. Explicitly sets RDAC3_MUX=RX1 + RX_EAR Mode=ON
+    # (both default OFF/ZERO on M51 mixer files!) across idp, qrd, and wcd9375qrd.
+    mm_routes = (
+        ("deep-buffer-playback speaker", "MultiMedia1"),
+        ("primary-playback speaker", "MultiMedia11"),
+        ("low-latency-playback speaker", "MultiMedia5"),
+        ("audio-ull-playback speaker", "MultiMedia8"),
+        ("compress-offload-playback speaker", "MultiMedia4"),
+        ("compress-offload-playback2 speaker", "MultiMedia7"),
+        ("mmap-playback speaker", "MultiMedia16"),
+    )
+    for mp_name in ("mixer_paths_idp.xml", "mixer_paths_qrd.xml", "mixer_paths_wcd9375qrd.xml"):
+        mp_file = work_dir / "vendor/etc" / mp_name
+        if not mp_file.exists():
+            continue
+        mt = mp_file.read_text(encoding="utf-8")
+        m_spk = re.search(r'(<path name="speaker">)(.*?)(</path>)', mt, re.S)
+        if not m_spk:
+            continue
+        spk_body = m_spk.group(2)
+        if 'name="RX_EAR Mode"' not in spk_body:
+            if '<path name="spk"' in spk_body:
+                ear_ctls = (
+                    '\n        <path name="rcv" />'
+                    '\n        <ctl name="RDAC3_MUX" value="RX1" />'
+                    '\n        <ctl name="RX_EAR Mode" value="ON" />'
+                    '\n        <ctl name="RX_RX0 Digital Volume" value="80" />'
+                    '\n        <ctl name="EAR PA Gain" value="G_6_DB" />\n    '
+                )
+            else:
+                ear_ctls = (
+                    '\n        <ctl name="RX_MACRO RX0 MUX" value="AIF1_PB" />'
+                    '\n        <ctl name="RX_CDC_DMA_RX_0 Channels" value="One" />'
+                    '\n        <ctl name="RX INT0_1 MIX1 INP0" value="RX0" />'
+                    '\n        <ctl name="RX INT0 DEM MUX" value="CLSH_DSM_OUT" />'
+                    '\n        <ctl name="EAR_RDAC Switch" value="1" />'
+                    '\n        <ctl name="RDAC3_MUX" value="RX1" />'
+                    '\n        <ctl name="RX_EAR Mode" value="ON" />'
+                    '\n        <ctl name="RX_RX0 Digital Volume" value="80" />\n    '
+                )
+            new_spk_body = spk_body.rstrip() + ear_ctls
+            mt = mt[:m_spk.start(2)] + new_spk_body + mt[m_spk.end(2):]
         added_routes = 0
-        for p_name, mm in mm_routes:
+        target_routes = mm_routes if mp_name == "mixer_paths_idp.xml" else tuple(
+            (p.replace(" speaker", ""), mm) for p, mm in mm_routes
+        ) + (
+            ("compress-offload-playback3", "MultiMedia10"),
+            ("compress-offload-playback4", "MultiMedia11"),
+            ("compress-offload-playback5", "MultiMedia12"),
+            ("compress-offload-playback6", "MultiMedia13"),
+            ("compress-offload-playback7", "MultiMedia14"),
+            ("compress-offload-playback8", "MultiMedia15"),
+            ("compress-offload-playback9", "MultiMedia16"),
+        )
+        for p_name, mm in target_routes:
             wsa_ctl = f'<ctl name="WSA_CDC_DMA_RX_0 Audio Mixer {mm}" value="1" />'
             rx_ctl = f'<ctl name="RX_CDC_DMA_RX_0 Audio Mixer {mm}" value="1" />'
             m_blk = re.search(rf'(<path name="{re.escape(p_name)}">)(.*?)(</path>)', mt, re.S)
@@ -1504,9 +1533,9 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
                 new_body = m_blk.group(2).rstrip() + f"\n        {rx_ctl}\n    "
                 mt = mt[:m_blk.start(2)] + new_body + mt[m_blk.end(2):]
                 added_routes += 1
-        mp_idp.write_text(mt, encoding="utf-8", newline="\n")
-        ET.parse(mp_idp)
-        print(f"  [+] Enabled safe Dual/Stereo Speaker in mixer_paths_idp.xml (vol=76, mirrored {added_routes} media routes)")
+        mp_file.write_text(mt, encoding="utf-8", newline="\n")
+        ET.parse(mp_file)
+        print(f"  [+] Enabled Dual/Stereo Speaker in {mp_name} (RDAC3_MUX=RX1, RX_EAR Mode=ON, vol=80, +{added_routes} media routes)")
 
     # GenUI permissions for SystemUI + AODService Now Brief cards
     sysui_perm = work_dir / "system/system/system_ext/etc/permissions/com.android.systemui.xml"
@@ -1595,7 +1624,19 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/adrenoboost 2\n"
         "    write /sys/class/kgsl/kgsl-3d0/force_clk_on 0\n"
         "    # Stop userspace thermal-engine throttling (kernel critical shutdown stays active)\n"
-        "    stop thermal-engine\n",
+        "    stop thermal-engine\n"
+        "    # Stop crashing perfetto traced daemon loop (was respawning 25x/sec and burning CPU)\n"
+        "    setprop persist.traced.enable 0\n"
+        "    setprop debug.perfmond.default.perfetto 0\n"
+        "    stop traced\n"
+        "    stop traced_probes\n"
+        "on early-boot\n"
+        "    setprop persist.traced.enable 0\n"
+        "    setprop debug.perfmond.default.perfetto 0\n"
+        "on property:init.svc.traced=running\n"
+        "    stop traced\n"
+        "on property:init.svc.traced_probes=running\n"
+        "    stop traced_probes\n",
         encoding="utf-8",
         newline="\n",
     )

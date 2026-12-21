@@ -76,8 +76,200 @@
     return-void
 .end method
 
+.method private static queryDataColumn(Landroid/content/Context;Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
+    .registers 13
+
+    const/4 v0, 0x0
+
+    const/4 v1, 0x1
+
+    new-array v4, v1, [Ljava/lang/String;
+
+    const/4 v1, 0x0
+
+    const-string v2, "_data"
+
+    aput-object v2, v4, v1
+
+    :try_start_q
+    invoke-virtual {p0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v2
+
+    const/4 v7, 0x0
+
+    move-object v3, p1
+
+    move-object v5, p2
+
+    move-object v6, p3
+
+    invoke-virtual/range {v2 .. v7}, Landroid/content/ContentResolver;->query(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;
+
+    move-result-object v2
+    :try_end_q
+    .catch Ljava/lang/Throwable; {:try_start_q .. :try_end_q} :catch_q_outer
+
+    if-eqz v2, :cond_q_ret
+
+    :try_start_c
+    invoke-interface {v2}, Landroid/database/Cursor;->moveToFirst()Z
+
+    move-result v3
+
+    if-eqz v3, :cond_q_close
+
+    const-string v3, "_data"
+
+    invoke-interface {v2, v3}, Landroid/database/Cursor;->getColumnIndex(Ljava/lang/String;)I
+
+    move-result v3
+
+    if-ltz v3, :cond_q_close
+
+    invoke-interface {v2, v3}, Landroid/database/Cursor;->getString(I)Ljava/lang/String;
+
+    move-result-object v3
+
+    if-eqz v3, :cond_q_close
+
+    const-string v4, "/"
+
+    invoke-virtual {v3, v4}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+
+    move-result v4
+    :try_end_c
+    .catch Ljava/lang/Throwable; {:try_start_c .. :try_end_c} :catch_c
+    .catchall {:try_start_c .. :try_end_c} :catchall_c
+
+    if-eqz v4, :cond_q_close
+
+    move-object v0, v3
+
+    :cond_q_close
+    :try_start_cl
+    invoke-interface {v2}, Landroid/database/Cursor;->close()V
+    :try_end_cl
+    .catch Ljava/lang/Throwable; {:try_start_cl .. :try_end_cl} :catch_q_outer
+
+    return-object v0
+
+    :catch_c
+    :try_start_cl2
+    invoke-interface {v2}, Landroid/database/Cursor;->close()V
+    :try_end_cl2
+    .catch Ljava/lang/Throwable; {:try_start_cl2 .. :try_end_cl2} :catch_q_outer
+
+    return-object v0
+
+    :catchall_c
+    move-exception v3
+
+    :try_start_cl3
+    invoke-interface {v2}, Landroid/database/Cursor;->close()V
+    :try_end_cl3
+    .catch Ljava/lang/Throwable; {:try_start_cl3 .. :try_end_cl3} :catch_cl3
+
+    :catch_cl3
+    throw v3
+
+    :catch_q_outer
+    :cond_q_ret
+    return-object v0
+.end method
+
+.method private static queryDisplayName(Landroid/content/Context;Landroid/net/Uri;)Ljava/lang/String;
+    .registers 10
+
+    const/4 v0, 0x0
+
+    const/4 v1, 0x1
+
+    new-array v4, v1, [Ljava/lang/String;
+
+    const/4 v1, 0x0
+
+    const-string v2, "_display_name"
+
+    aput-object v2, v4, v1
+
+    :try_start_dn
+    invoke-virtual {p0}, Landroid/content/Context;->getContentResolver()Landroid/content/ContentResolver;
+
+    move-result-object v2
+
+    const/4 v5, 0x0
+
+    const/4 v6, 0x0
+
+    const/4 v7, 0x0
+
+    move-object v3, p1
+
+    invoke-virtual/range {v2 .. v7}, Landroid/content/ContentResolver;->query(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;
+
+    move-result-object v2
+    :try_end_dn
+    .catch Ljava/lang/Throwable; {:try_start_dn .. :try_end_dn} :catch_dn_outer
+
+    if-eqz v2, :cond_dn_ret
+
+    :try_start_dc
+    invoke-interface {v2}, Landroid/database/Cursor;->moveToFirst()Z
+
+    move-result v3
+
+    if-eqz v3, :cond_dn_close
+
+    const-string v3, "_display_name"
+
+    invoke-interface {v2, v3}, Landroid/database/Cursor;->getColumnIndex(Ljava/lang/String;)I
+
+    move-result v3
+
+    if-ltz v3, :cond_dn_close
+
+    invoke-interface {v2, v3}, Landroid/database/Cursor;->getString(I)Ljava/lang/String;
+
+    move-result-object v0
+    :try_end_dc
+    .catch Ljava/lang/Throwable; {:try_start_dc .. :try_end_dc} :catch_dc
+    .catchall {:try_start_dc .. :try_end_dc} :catchall_dc
+
+    :cond_dn_close
+    :try_start_dcl
+    invoke-interface {v2}, Landroid/database/Cursor;->close()V
+    :try_end_dcl
+    .catch Ljava/lang/Throwable; {:try_start_dcl .. :try_end_dcl} :catch_dn_outer
+
+    return-object v0
+
+    :catch_dc
+    :try_start_dcl2
+    invoke-interface {v2}, Landroid/database/Cursor;->close()V
+    :try_end_dcl2
+    .catch Ljava/lang/Throwable; {:try_start_dcl2 .. :try_end_dcl2} :catch_dn_outer
+
+    return-object v0
+
+    :catchall_dc
+    move-exception v3
+
+    :try_start_dcl3
+    invoke-interface {v2}, Landroid/database/Cursor;->close()V
+    :try_end_dcl3
+    .catch Ljava/lang/Throwable; {:try_start_dcl3 .. :try_end_dcl3} :catch_dcl3
+
+    :catch_dcl3
+    throw v3
+
+    :catch_dn_outer
+    :cond_dn_ret
+    return-object v0
+.end method
+
 .method public static resolvePath(Landroid/content/Context;Landroid/net/Uri;)Ljava/lang/String;
-    .registers 9
+    .registers 11
 
     const/4 v0, 0x0
 
@@ -130,7 +322,9 @@
 
     const-string v3, ":"
 
-    invoke-virtual {v2, v3}, Ljava/lang/String;->split(Ljava/lang/String;)[Ljava/lang/String;
+    const/4 v4, 0x2
+
+    invoke-virtual {v2, v3, v4}, Ljava/lang/String;->split(Ljava/lang/String;I)[Ljava/lang/String;
 
     move-result-object v3
 
@@ -202,7 +396,9 @@
 
     move-result v3
 
-    if-eqz v3, :cond_fallback
+    if-eqz v3, :cond_media
+
+    if-eqz v2, :cond_fallback
 
     const-string v3, "raw:"
 
@@ -210,20 +406,259 @@
 
     move-result v3
 
-    if-eqz v3, :cond_fallback
+    if-eqz v3, :cond_dl_msf
 
     const/4 v3, 0x4
 
     invoke-virtual {v2, v3}, Ljava/lang/String;->substring(I)Ljava/lang/String;
 
     move-result-object v0
-    :try_end_r
-    .catch Ljava/lang/Throwable; {:try_start_r .. :try_end_r} :catch_r
 
     return-object v0
 
+    :cond_dl_msf
+    const-string v3, "msf:"
+
+    invoke-virtual {v2, v3}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+
+    move-result v3
+
+    if-nez v3, :cond_strip4
+
+    const-string v3, "msd:"
+
+    invoke-virtual {v2, v3}, Ljava/lang/String;->startsWith(Ljava/lang/String;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_dl_num
+
+    :cond_strip4
+    const/4 v3, 0x4
+
+    invoke-virtual {v2, v3}, Ljava/lang/String;->substring(I)Ljava/lang/String;
+
+    move-result-object v2
+
+    const-string v3, "external"
+
+    invoke-static {v3}, Landroid/provider/MediaStore$Files;->getContentUri(Ljava/lang/String;)Landroid/net/Uri;
+
+    move-result-object v3
+
+    const-string v4, "_id=?"
+
+    const/4 v5, 0x1
+
+    new-array v5, v5, [Ljava/lang/String;
+
+    const/4 v6, 0x0
+
+    aput-object v2, v5, v6
+
+    invoke-static {p0, v3, v4, v5}, Lcom/leviathan/fota/LocalUpdateFragment;->queryDataColumn(Landroid/content/Context;Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v3
+
+    if-eqz v3, :cond_fallback
+
+    return-object v3
+
+    :cond_dl_num
+    invoke-static {v2}, Ljava/lang/Long;->parseLong(Ljava/lang/String;)J
+
+    move-result-wide v3
+
+    const-string v5, "content://downloads/public_downloads"
+
+    invoke-static {v5}, Landroid/net/Uri;->parse(Ljava/lang/String;)Landroid/net/Uri;
+
+    move-result-object v5
+
+    invoke-static {v5, v3, v4}, Landroid/content/ContentUris;->withAppendedId(Landroid/net/Uri;J)Landroid/net/Uri;
+
+    move-result-object v3
+
+    invoke-static {p0, v3, v0, v0}, Lcom/leviathan/fota/LocalUpdateFragment;->queryDataColumn(Landroid/content/Context;Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v3
+
+    if-eqz v3, :cond_dl_ms_num
+
+    return-object v3
+
+    :cond_dl_ms_num
+    const-string v3, "external"
+
+    invoke-static {v3}, Landroid/provider/MediaStore$Files;->getContentUri(Ljava/lang/String;)Landroid/net/Uri;
+
+    move-result-object v3
+
+    const-string v4, "_id=?"
+
+    const/4 v5, 0x1
+
+    new-array v5, v5, [Ljava/lang/String;
+
+    const/4 v6, 0x0
+
+    aput-object v2, v5, v6
+
+    invoke-static {p0, v3, v4, v5}, Lcom/leviathan/fota/LocalUpdateFragment;->queryDataColumn(Landroid/content/Context;Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v3
+
+    if-eqz v3, :cond_fallback
+
+    return-object v3
+
+    :cond_media
+    const-string v3, "com.android.providers.media.documents"
+
+    invoke-virtual {v3, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+
+    move-result v3
+
+    if-eqz v3, :cond_fallback
+
+    const-string v3, ":"
+
+    const/4 v4, 0x2
+
+    invoke-virtual {v2, v3, v4}, Ljava/lang/String;->split(Ljava/lang/String;I)[Ljava/lang/String;
+
+    move-result-object v3
+
+    array-length v4, v3
+
+    const/4 v5, 0x2
+
+    if-lt v4, v5, :cond_fallback
+
+    const/4 v4, 0x1
+
+    aget-object v2, v3, v4
+
+    const-string v3, "external"
+
+    invoke-static {v3}, Landroid/provider/MediaStore$Files;->getContentUri(Ljava/lang/String;)Landroid/net/Uri;
+
+    move-result-object v3
+
+    const-string v4, "_id=?"
+
+    const/4 v5, 0x1
+
+    new-array v5, v5, [Ljava/lang/String;
+
+    const/4 v6, 0x0
+
+    aput-object v2, v5, v6
+
+    invoke-static {p0, v3, v4, v5}, Lcom/leviathan/fota/LocalUpdateFragment;->queryDataColumn(Landroid/content/Context;Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v3
+    :try_end_r
+    .catch Ljava/lang/Throwable; {:try_start_r .. :try_end_r} :catch_r
+
+    if-eqz v3, :cond_fallback
+
+    return-object v3
+
     :catch_r
     :cond_fallback
+    # Fallback 1: direct _data query (handles Samsung My Files / FileProvider / MediaStore URIs)
+    invoke-static {p0, p1, v0, v0}, Lcom/leviathan/fota/LocalUpdateFragment;->queryDataColumn(Landroid/content/Context;Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_fb_name
+
+    return-object v1
+
+    :cond_fb_name
+    # Fallback 2: DISPLAY_NAME check in /sdcard/Download/<name>, /sdcard/<name>, and MediaStore.Files
+    invoke-static {p0, p1}, Lcom/leviathan/fota/LocalUpdateFragment;->queryDisplayName(Landroid/content/Context;Landroid/net/Uri;)Ljava/lang/String;
+
+    move-result-object v1
+
+    if-eqz v1, :cond_ret_null
+
+    new-instance v2, Ljava/lang/StringBuilder;
+
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+
+    const-string v3, "/sdcard/Download/"
+
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v2
+
+    new-instance v3, Ljava/io/File;
+
+    invoke-direct {v3, v2}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v3}, Ljava/io/File;->exists()Z
+
+    move-result v3
+
+    if-eqz v3, :cond_fb_root
+
+    return-object v2
+
+    :cond_fb_root
+    new-instance v2, Ljava/lang/StringBuilder;
+
+    invoke-direct {v2}, Ljava/lang/StringBuilder;-><init>()V
+
+    const-string v3, "/sdcard/"
+
+    invoke-virtual {v2, v3}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v2, v1}, Ljava/lang/StringBuilder;->append(Ljava/lang/String;)Ljava/lang/StringBuilder;
+
+    invoke-virtual {v2}, Ljava/lang/StringBuilder;->toString()Ljava/lang/String;
+
+    move-result-object v2
+
+    new-instance v3, Ljava/io/File;
+
+    invoke-direct {v3, v2}, Ljava/io/File;-><init>(Ljava/lang/String;)V
+
+    invoke-virtual {v3}, Ljava/io/File;->exists()Z
+
+    move-result v3
+
+    if-eqz v3, :cond_fb_ms
+
+    return-object v2
+
+    :cond_fb_ms
+    const-string v2, "external"
+
+    invoke-static {v2}, Landroid/provider/MediaStore$Files;->getContentUri(Ljava/lang/String;)Landroid/net/Uri;
+
+    move-result-object v2
+
+    const-string v3, "_display_name=?"
+
+    const/4 v4, 0x1
+
+    new-array v4, v4, [Ljava/lang/String;
+
+    const/4 v5, 0x0
+
+    aput-object v1, v4, v5
+
+    invoke-static {p0, v2, v3, v4}, Lcom/leviathan/fota/LocalUpdateFragment;->queryDataColumn(Landroid/content/Context;Landroid/net/Uri;Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/String;
+
+    move-result-object v0
+
+    :cond_ret_null
     return-object v0
 .end method
 

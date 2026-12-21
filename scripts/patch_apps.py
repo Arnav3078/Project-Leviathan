@@ -211,53 +211,46 @@ def patch_sec_settings(dec_dir: Path) -> None:
     else:
         raise RuntimeError(f"Missing banner or sec_software_info_settings.xml (banner={banner_src.exists()}, xml={sw_xml.exists()})")
 
-    # Add Galaxy M51 device photo at the top of About phone
+    # Add Galaxy M51 device photo natively inside sec_device_info_settings_header.xml (no separate card corners)
     m51_photo_src = Path(__file__).resolve().parent.parent / "resources" / "m51" / "settings" / "m51_device_photo.png"
     if m51_photo_src.exists():
         p_drawable = dec_dir / "res" / "drawable-nodpi" / "leviathan_m51_photo.png"
         p_drawable.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(m51_photo_src, p_drawable)
-        p_layout = dec_dir / "res" / "layout" / "leviathan_m51_about_photo.xml"
-        p_layout.parent.mkdir(parents=True, exist_ok=True)
-        p_layout.write_text(
-            '<?xml version="1.0" encoding="utf-8"?>\n'
-            '<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"\n'
-            '    android:layout_width="match_parent"\n'
-            '    android:layout_height="wrap_content">\n'
-            '    <androidx.appcompat.widget.AppCompatImageView\n'
-            '        android:layout_width="match_parent"\n'
-            '        android:layout_height="180.0dp"\n'
-            '        android:scaleType="fitCenter"\n'
-            '        android:src="@drawable/leviathan_m51_photo" />\n'
-            '</FrameLayout>\n',
-            encoding="utf-8",
-            newline="\n",
-        )
-        ET.parse(p_layout)
-        about_added = False
-        for cand in ("sec_my_device_info.xml", "sec_device_info_settings.xml", "my_device_info.xml"):
-            axml = dec_dir / "res" / "xml" / cand
-            if not axml.exists():
-                continue
-            atxt = axml.read_text(encoding="utf-8")
-            if 'android:key="leviathan_m51_about_photo"' not in atxt:
-                pref_tag = (
-                    '    <com.android.settingslib.widget.LayoutPreference\n'
-                    '        android:layout="@layout/leviathan_m51_about_photo"\n'
-                    '        android:key="leviathan_m51_about_photo"\n'
-                    '        android:selectable="false"\n'
-                    '        android:order="-1000" />\n'
+        hdr_xml = dec_dir / "res" / "layout" / "sec_device_info_settings_header.xml"
+        if hdr_xml.exists():
+            ht = hdr_xml.read_text(encoding="utf-8")
+            if "leviathan_m51_photo" not in ht:
+                img_view = (
+                    '    <ImageView android:id="@+id/leviathan_m51_photo" '
+                    'android:layout_width="0.0dp" android:layout_height="176.0dp" '
+                    'android:layout_marginBottom="12.0dp" android:scaleType="fitCenter" '
+                    'android:src="@drawable/leviathan_m51_photo" '
+                    'app:layout_constraintEnd_toEndOf="parent" '
+                    'app:layout_constraintStart_toStartOf="parent" '
+                    'app:layout_constraintTop_toTopOf="parent" />\n'
                 )
-                m_ps = re.search(r"<PreferenceScreen[^>]*>", atxt)
-                if m_ps:
-                    atxt = atxt[:m_ps.end()] + "\n" + pref_tag + atxt[m_ps.end():]
-                    axml.write_text(atxt, encoding="utf-8", newline="\n")
-                    ET.parse(axml)
-                    print(f"  [+] Added Galaxy M51 photo to About phone ({cand})")
-                    about_added = True
-                    break
-        if not about_added:
-            print("  [!] Note: About phone XML not found for M51 photo")
+                id_anchor = 'android:id="@id/device_identity_container"'
+                assert id_anchor in ht, "device_identity_container missing in sec_device_info_settings_header.xml"
+                ht, n_c = re.subn(
+                    r'(android:id="@id/device_identity_container"[^>]*?)app:layout_constraintTop_toTopOf="parent"',
+                    r'\1app:layout_constraintTop_toBottomOf="@id/leviathan_m51_photo"',
+                    ht,
+                    count=1,
+                )
+                assert n_c == 1, "Failed to re-anchor device_identity_container below leviathan_m51_photo"
+                ht, n_i = re.subn(
+                    r'(<androidx\.constraintlayout\.widget\.ConstraintLayout[^>]*>\s*)',
+                    r'\1' + img_view,
+                    ht,
+                    count=1,
+                )
+                assert n_i == 1, "Failed to insert leviathan_m51_photo into header"
+                hdr_xml.write_text(ht, encoding="utf-8", newline="\n")
+                ET.parse(hdr_xml)
+                print("  [+] Embedded Galaxy M51 photo natively in sec_device_info_settings_header.xml")
+        else:
+            raise RuntimeError(f"Missing {hdr_xml}")
 
 
 def patch_settings_provider(dec_dir: Path) -> None:
@@ -575,14 +568,14 @@ def patch_samsung_camera(dec_dir: Path) -> None:
             reg = m_fl.group(3)
             guard_fl = (
                 f"if-nez {reg}, :cond_front_id_ok\n\n"
-                "    sget-object p0, Lcb/y;->FRONT_NORMAL:Lcb/y;\n\n"
+                "    sget-object p0, Lcb/y;->FRONT:Lcb/y;\n\n"
                 "    return-object p0\n\n"
                 "    :cond_front_id_ok\n"
                 f"    {m_fl.group(2)}"
             )
             sc = sc[:m_fl.start(2)] + guard_fl + sc[m_fl.end(2):]
             sm.write_text(sc, encoding="utf-8", newline="\n")
-            print(f"  [+] Guarded {sm.name}:b(IZ) FrontCameraIdList lookup to fall back to FRONT_NORMAL")
+            print(f"  [+] Guarded {sm.name}:b(IZ) FrontCameraIdList lookup to fall back to FRONT")
         break
 
     _patch_encoder_color_format(

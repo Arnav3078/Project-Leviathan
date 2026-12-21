@@ -900,6 +900,57 @@ def patch_netd_updatable(system_dir: Path) -> None:
         dst_so.write_bytes(data)
 
 
+
+def patch_libgui(system_dir: Path) -> None:
+    """Fix Android 17 H2BGraphicBufferProducer::V1_0::queueBuffer off-by-one unflatten bug.
+
+    Android 17 / One UI 9.5 QueueBufferInput::flatten writes an extra 1-byte bool at +0x2d
+    immediately after getFrameTimestamps (+0x2c). V1_0::H2BGraphicBufferProducer::queueBuffer
+    only skips 1 byte instead of 2, so Fence::unflatten reads garbage into numFds (> 1) and
+    returns EINVAL (-22) with 'H2BGraphicBufferProducer::queueBuffer - Invalid input'.
+    This breaks Screen Recorder (SmartCapture), adb shell screenrecord, and all HIDL
+    GraphicBufferSource video encoders (both OMX and Codec2).
+    """
+    lib64 = system_dir / "system/lib64/libgui.so"
+    if lib64.exists():
+        b = bytearray(lib64.read_bytes())
+        sig1 = bytes.fromhex("680040f9" "1fb500f1" "e2000054")  # ldr x8,[x3]; cmp x8,#0x2d; b.cs
+        i1 = b.find(sig1)
+        if i1 == -1:
+            raise RuntimeError("libgui.so (arm64): V1_0 queueBuffer cmp #0x2d signature not found")
+        if b.find(sig1, i1 + 1) != -1:
+            raise RuntimeError("libgui.so (arm64): V1_0 queueBuffer cmp #0x2d signature not unique")
+        sig2 = bytes.fromhex(
+            "00c00091" "480040f9" "08050091" "480000f9" "680040f9" "080500d1" "680000f9"
+        )  # add x0,x0,#0x30; ldr x8,[x2]; add x8,x8,#1; str; ldr x8,[x3]; sub x8,x8,#1; str
+        i2 = b.find(sig2, i1, i1 + 0x160)
+        if i2 == -1 or b.find(sig2, i2 + 1, i1 + 0x160) != -1:
+            raise RuntimeError("libgui.so (arm64): V1_0 queueBuffer byte-skip signature not unique")
+        b[i1 + 4:i1 + 8] = bytes.fromhex("1fb900f1")    # cmp x8, #0x2e
+        b[i2 + 8:i2 + 12] = bytes.fromhex("08090091")   # add x8, x8, #0x2
+        b[i2 + 20:i2 + 24] = bytes.fromhex("080900d1")  # sub x8, x8, #0x2
+        lib64.write_bytes(bytes(b))
+        print(f"  [+] lib64/libgui.so: fixed V1_0 H2BGraphicBufferProducer::queueBuffer (+0x2d -> +0x2e) @ 0x{i1+4:x}, 0x{i2+8:x}, 0x{i2+20:x}")
+
+    lib32 = system_dir / "system/lib/libgui.so"
+    if lib32.exists():
+        b = bytearray(lib32.read_bytes())
+        reps = (
+            (bytes.fromhex("2d2f" "cdf810a0" "33d3"), bytes.fromhex("2d2f"), bytes.fromhex("2e2f"), "cmp r7,#0x2e"),
+            (bytes.fromhex("a7f12d00" "2b69" "0428"), bytes.fromhex("a7f12d00"), bytes.fromhex("a7f12e00"), "sub.w r0,r7,#0x2e"),
+            (bytes.fromhex("d5f82d00" "4ff00008" "a7f13101"), bytes.fromhex("d5f82d00" "4ff00008" "a7f13101"), bytes.fromhex("d5f82e00" "4ff00008" "a7f13201"), "ldr [r5,#0x2e]/sub #0x32"),
+            (bytes.fromhex("d5f83110" "0438" "0690"), bytes.fromhex("d5f83110"), bytes.fromhex("d5f83210"), "ldr [r5,#0x32]"),
+            (bytes.fromhex("05f1350c" "a3f1010e"), bytes.fromhex("05f1350c"), bytes.fromhex("05f1360c"), "add.w ip,r5,#0x36"),
+        )
+        for sig, old, new, label in reps:
+            idx = b.find(sig)
+            if idx == -1 or b.find(sig, idx + 1) != -1:
+                raise RuntimeError(f"libgui.so (arm32): signature not unique for {label}")
+            b[idx:idx + len(old)] = new
+        lib32.write_bytes(bytes(b))
+        print("  [+] lib/libgui.so: fixed V1_0 H2BGraphicBufferProducer::queueBuffer (+0x2d -> +0x2e, 5 sites)")
+
+
 def patch_native(work_dir: Path) -> None:
     system_dir = work_dir / "system"
     vendor_dir = work_dir / "vendor"
@@ -911,6 +962,7 @@ def patch_native(work_dir: Path) -> None:
     patch_surfaceflinger(system_dir)
     patch_libmeminfo(system_dir)
     patch_libstagefright(system_dir, vendor_dir)
+    patch_libgui(system_dir)
     patch_libprocessgroup_setup(system_dir)
     patch_netbpfload(system_dir)
     patch_netd_updatable(system_dir)
