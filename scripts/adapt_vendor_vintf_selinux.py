@@ -1295,11 +1295,14 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "ro.config.max_starting_bg": "4",
         "debug.sf.early_phase_offset_ns": "500000",
         "debug.sf.early_app_phase_offset_ns": "500000",
-        "sys.sysctl.swappiness": "130",
-        "ro.slmk.dha_cached_max": "16",
-        "ro.slmk.dha_empty_max": "16",
-        "ro.slmk.custom_sw_limit": "300",
-        "ro.slmk.upgrade_pressure": "50",
+        "sys.sysctl.swappiness": "60",
+        "ro.slmk.dha_cached_max": "24",
+        "ro.slmk.dha_empty_max": "24",
+        "ro.slmk.custom_sw_limit": "2048",
+        "ro.slmk.upgrade_pressure": "80",
+        "ro.slmk.freelimit_val": "5",
+        "ro.lmk.swap_free_low_percentage": "10",
+        "ro.slmk.swap_free_low_percentage": "10",
         "dalvik.vm.dex2oat-threads": "8",
         "dalvik.vm.boot-dex2oat-threads": "8",
         "dalvik.vm.image-dex2oat-threads": "8",
@@ -1354,11 +1357,14 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "persist.sys.unica.nativeblur": "true",
         "renderthread.skia.reduceopstasksplitting": "true",
         "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
-        "sys.sysctl.swappiness": "130",
-        "ro.slmk.dha_cached_max": "16",
-        "ro.slmk.dha_empty_max": "16",
-        "ro.slmk.custom_sw_limit": "300",
-        "ro.slmk.upgrade_pressure": "50",
+        "sys.sysctl.swappiness": "60",
+        "ro.slmk.dha_cached_max": "24",
+        "ro.slmk.dha_empty_max": "24",
+        "ro.slmk.custom_sw_limit": "2048",
+        "ro.slmk.upgrade_pressure": "80",
+        "ro.slmk.freelimit_val": "5",
+        "ro.lmk.swap_free_low_percentage": "10",
+        "ro.slmk.swap_free_low_percentage": "10",
         "ro.sf.blurs_are_expensive": None,
         "debug.renderengine.backend": None,
         "media.stagefright.thumbnail.prefer_hw_codecs": "true",
@@ -1606,6 +1612,7 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    write /proc/sys/vm/vfs_cache_pressure 50\n"
         "    write /proc/sys/vm/dirty_ratio 15\n"
         "    write /proc/sys/vm/watermark_scale_factor 10\n"
+        "    write /proc/sys/vm/extra_free_kbytes 24576\n"
         "    write /proc/sys/vm/dirty_background_ratio 5\n"
         "    # Larger I/O read-ahead buffer for snappier app & One UI loading\n"
         "    write /sys/block/sda/queue/read_ahead_kb 1024\n"
