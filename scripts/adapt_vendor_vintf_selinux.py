@@ -147,9 +147,14 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
                 shutil.copytree(src_d, dst_d, symlinks=True)
                 print(f"  [+] Copied S26U SAIV DB: vendor/{rel}")
 
-    # Apply M51 vendor overrides (proven 1.5::IRadio RIL stack + a73xqxx light/brightness HAL)
+    # Apply M51 vendor overrides (proven 1.5::IRadio RIL stack + a73xqxx light/brightness & face@3.0 HALs)
     v_ovr = Path(__file__).resolve().parent.parent / "resources/m51/vendor_overrides/vendor"
     if v_ovr.is_dir():
+        for obsolete in (
+            "bin/hw/vendor.samsung.hardware.biometrics.face@2.0-service",
+            "etc/init/vendor.samsung.hardware.biometrics.face@2.0-service.rc",
+        ):
+            (work_dir / "vendor" / obsolete).unlink(missing_ok=True)
         for src_f in sorted(v_ovr.rglob("*")):
             if not src_f.is_file():
                 continue
@@ -161,7 +166,7 @@ def stage_work_dir(layout: dict, work_dir: Path, move_mode: bool = False) -> Non
                 dst_f.chmod(0o755)
             else:
                 dst_f.chmod(0o644)
-        print("  [+] Applied M51 vendor overrides (1.5::IRadio RIL stack + a73xqxx light HAL)")
+        print("  [+] Applied M51 vendor overrides (1.5::IRadio RIL stack + a73xqxx light & face@3.0 HALs)")
 
     # Stage original Android fs metadata (uid/gid/mode/capabilities) so pack_and_validate restores them
     meta_out = work_dir / "fs_meta"
@@ -640,9 +645,32 @@ def adapt_vintf(work_dir: Path, m51_sys_dir: Path) -> None:
     vm = work_dir / "vendor/etc/vintf/manifest.xml"
     txt = vm.read_text(encoding="utf-8")
 
-    # FCM 4 -> 5 and upgrade IRadio manifest entry to 1.5 to match 1.5::IRadio RIL override
+    # FCM 4 -> 5, upgrade IRadio manifest entry to 1.5, and add ISehBiometricsFace 3.0 to match face@3.0 override
     txt = re.sub(r'type="device" target-level="4">', 'type="device" target-level="5">', txt)
     txt = txt.replace("1.4::IRadio", "1.5::IRadio")
+
+    def _bump_face_hal(m: re.Match[str]) -> str:
+        blk = m.group(0)
+        if "<version>3.0</version>" not in blk:
+            blk = blk.replace(
+                "<version>2.0</version>",
+                "<version>2.0</version>\n        <version>3.0</version>",
+                1,
+            )
+        if "@3.0::ISehBiometricsFace/default" not in blk:
+            blk = blk.replace(
+                "<fqname>@2.0::ISehBiometricsFace/default</fqname>",
+                "<fqname>@2.0::ISehBiometricsFace/default</fqname>\n        <fqname>@3.0::ISehBiometricsFace/default</fqname>",
+                1,
+            )
+        return blk
+
+    txt = re.sub(
+        r"<hal\b[^>]*>\s*<name>vendor\.samsung\.hardware\.biometrics\.face</name>(?:(?!</hal>).)*?</hal>",
+        _bump_face_hal,
+        txt,
+        flags=re.DOTALL,
+    )
 
     # Remove HIDL configstore & HIDL vibrator blocks (AIDL shim replaces HIDL vibrator).
     # Negative lookahead (?:(?!</hal>).)*? ensures matching stays strictly inside a single <hal> element.
@@ -865,6 +893,12 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
         ovr_fc = [
             ("/(vendor|system/vendor)/bin/hw/rild", "u:object_r:rild_exec:s0"),
             ("/(vendor|system/vendor)/bin/hw/vendor\\.samsung\\.hardware\\.light-service", "u:object_r:hal_light_default_exec:s0"),
+            ("/(vendor|system/vendor)/bin/hw/vendor\\.samsung\\.hardware\\.biometrics\\.face@3\\.0-service", "u:object_r:hal_face_default_exec:s0"),
+            ("/(vendor|system/vendor)/etc/init/vendor\\.samsung\\.hardware\\.biometrics\\.face@3\\.0-service\\.rc", "u:object_r:vendor_configs_file:s0"),
+            ("/(vendor|system/vendor)/lib/vendor\\.samsung\\.hardware\\.biometrics\\.face@2\\.0\\.so", "u:object_r:vendor_file:s0"),
+            ("/(vendor|system/vendor)/lib/vendor\\.samsung\\.hardware\\.biometrics\\.face@3\\.0\\.so", "u:object_r:vendor_file:s0"),
+            ("/(vendor|system/vendor)/lib64/vendor\\.samsung\\.hardware\\.biometrics\\.face@2\\.0\\.so", "u:object_r:vendor_file:s0"),
+            ("/(vendor|system/vendor)/lib64/vendor\\.samsung\\.hardware\\.biometrics\\.face@3\\.0\\.so", "u:object_r:vendor_file:s0"),
             ("/(vendor|system/vendor)/lib64/libSemDataProps\\.so", "u:object_r:vendor_file:s0"),
             ("/(vendor|system/vendor)/lib64/libSemTelephonyProps\\.so", "u:object_r:vendor_file:s0"),
             ("/(vendor|system/vendor)/lib64/libqmiservices-ext\\.so", "u:object_r:vendor_file:s0"),
@@ -872,7 +906,7 @@ def adapt_selinux(work_dir: Path, m51: dict) -> None:
             ("/(vendor|system/vendor)/lib64/libsemnativecarrierfeature\\.so", "u:object_r:vendor_file:s0"),
         ]
         for pat, ctx in ovr_fc:
-            if pat.split("/")[-1] not in vfc_txt:
+            if pat not in vfc_txt:
                 vfc_txt += f"\n{pat}   {ctx}\n"
         vfc.write_text(vfc_txt, encoding="utf-8", newline="\n")
 
