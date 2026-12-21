@@ -597,6 +597,41 @@ def patch_samsung_camera(dec_dir: Path) -> None:
             print(f"  [+] Guarded {sm.name}:S() against null cb.d0 listener (Portrait crash)")
         break
 
+    # Fix Portrait mode (DualBokehPhotoMaker) NPE freeze on M51:
+    # Device 0 lacks feature 15 so CamCapability.K("0", 0) returns
+    # availableTetraPictureStreamConfigurations ([4624x3468, 4624x2604, 3472x3472, 4624x2084]).
+    # With camera-feature.xml set to 4000x3000/4000x2252/4000x1800,
+    # SizeUtils.getLimitedMaximumSizeByRatio() returns null and Objects.requireNonNull()
+    # throws NullPointerException(null) in ConnectMakerRequest, shutting down Camera 21.
+    db_path = find_smali(dec_dir, "com/samsung/android/camera/core2/maker/DualBokehPhotoMaker.smali")
+    db_txt = db_path.read_text(encoding="utf-8")
+    pat_bokeh = (
+        r"(invoke-static \{([vp]\d+), ([vp]\d+)\}, "
+        r"Lcom/samsung/android/camera/core2/util/SizeUtils;->"
+        r"getLimitedMaximumSizeByRatio\(Landroid/util/Size;Ljava/util/Collection;\)"
+        r"Landroid/util/Size;\s+(?:\.line \d+\s+)*move-result-object ([vp]\d+))"
+    )
+    m_bokeh = re.search(pat_bokeh, db_txt)
+    if not m_bokeh:
+        raise RuntimeError("getLimitedMaximumSizeByRatio call not found in DualBokehPhotoMaker.smali")
+    if ":cond_bokeh_size_ok" not in db_txt:
+        r_size, r_list, r_out = m_bokeh.group(2), m_bokeh.group(3), m_bokeh.group(4)
+        fallback = (
+            f"{m_bokeh.group(1)}\n\n"
+            f"    if-nez {r_out}, :cond_bokeh_size_ok\n\n"
+            f"    invoke-static {{{r_size}, {r_list}}}, "
+            "Lcom/samsung/android/camera/core2/util/SizeUtils;->"
+            "getMaximumSizeByRatio(Landroid/util/Size;Ljava/util/Collection;)"
+            "Landroid/util/Size;\n\n"
+            f"    move-result-object {r_out}\n\n"
+            f"    if-nez {r_out}, :cond_bokeh_size_ok\n\n"
+            f"    move-object {r_out}, {r_size}\n\n"
+            "    :cond_bokeh_size_ok"
+        )
+        db_txt = db_txt[:m_bokeh.start(1)] + fallback + db_txt[m_bokeh.end(1):]
+        db_path.write_text(db_txt, encoding="utf-8", newline="\n")
+        print("  [+] Added DualBokehPhotoMaker.prepareFirstPicStreamConfig null-size fallback (Portrait freeze fix)")
+
     _patch_encoder_color_format(
         dec_dir,
         "com/samsung/vcore/sum/core/filter/EncoderFilter.smali",
