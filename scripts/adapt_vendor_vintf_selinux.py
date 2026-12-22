@@ -1308,6 +1308,7 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "ro.surface_flinger.use_content_detection_for_refresh_rate": "false",
         "persist.sys.unica.nativeblur": "true",
         "persist.sys.unica.pif": "true",
+        "persist.sys.pif.version": "20261205",
         "persist.sys.pif.product": "bluejay_beta",
         "persist.sys.pif.device": "bluejay",
         "persist.sys.pif.manufacturer": "Google",
@@ -1676,11 +1677,20 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/down_rate_limit_us 20000\n"
         "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/up_rate_limit_us 500\n"
         "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/down_rate_limit_us 20000\n"
-        "    # Full Adreno 618 GPU performance (no artificial freq cap, responsive boost)\n"
+        "    write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/iowait_boost_enable 1\n"
+        "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/iowait_boost_enable 1\n"
+        "    # Adreno 618 GPU mild OC (750 MHz via kernel sdmmagpie-gpu.dtsi speed-bin 146)\n"
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/governor msm-adreno-tz\n"
-        "    write /sys/class/kgsl/kgsl-3d0/devfreq/adrenoboost 2\n"
+        "    write /sys/class/kgsl/kgsl-3d0/devfreq/max_freq 750000000\n"
+        "    write /sys/class/kgsl/kgsl-3d0/max_gpuclk 750000000\n"
+        "    write /sys/class/kgsl/kgsl-3d0/max_pwrlevel 0\n"
+        "    write /sys/class/kgsl/kgsl-3d0/idle_timer 80\n"
         "    write /sys/class/kgsl/kgsl-3d0/force_clk_on 0\n"
-        "    # Keep camera-daemon/encoder responsive during 4K30 recording\n"
+        "    # Snappy UI/app scheduling + keep camera-daemon responsive during 4K30 recording\n"
+        "    write /dev/stune/top-app/schedtune.boost 10\n"
+        "    write /dev/stune/top-app/schedtune.prefer_idle 1\n"
+        "    write /dev/stune/foreground/schedtune.boost 5\n"
+        "    write /dev/stune/foreground/schedtune.prefer_idle 1\n"
         "    write /dev/stune/camera-daemon/schedtune.boost 15\n"
         "    write /dev/stune/camera-daemon/schedtune.prefer_idle 1\n"
         "    # Stop userspace thermal-engine throttling (kernel critical shutdown stays active)\n"
@@ -1704,6 +1714,29 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         newline="\n",
     )
     print("  [+] Installed /system/etc/init/leviathan_perf.rc for CPU/GPU/IO/VM tuning")
+
+    # Pre-install bundled user apps from resources/m51/apps/ (preserving original signatures)
+    bundled_onefluid = Path(__file__).resolve().parent.parent / "resources/m51/apps/OneFluid.apk"
+    if bundled_onefluid.is_file():
+        import zipfile
+        app_dir = work_dir / "system/system/app/OneFluid"
+        if app_dir.exists():
+            shutil.rmtree(app_dir)
+        app_dir.mkdir(parents=True, exist_ok=True)
+        dst_of = app_dir / "OneFluid.apk"
+        shutil.copy2(bundled_onefluid, dst_of)
+        dst_of.chmod(0o644)
+        lib_dir = app_dir / "lib/arm64"
+        extracted_libs = 0
+        with zipfile.ZipFile(bundled_onefluid, "r") as zf:
+            for member in zf.namelist():
+                if member.startswith("lib/arm64-v8a/") and member.endswith(".so"):
+                    lib_dir.mkdir(parents=True, exist_ok=True)
+                    out_so = lib_dir / Path(member).name
+                    out_so.write_bytes(zf.read(member))
+                    out_so.chmod(0o644)
+                    extracted_libs += 1
+        print(f"  [+] Pre-installed OneFluid.apk -> /system/app/OneFluid/ ({extracted_libs} arm64 libs extracted)")
 
     # Stop S26U insthk daemon from looping 3x/sec on missing AIDL ISehHdcp/default
     insthk_rc = work_dir / "system/system/etc/init/insthk_qsee.rc"
