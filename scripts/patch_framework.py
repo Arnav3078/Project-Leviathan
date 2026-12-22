@@ -1156,7 +1156,37 @@ def _patch_face_hidl_session_wrapper(srv_dir: Path) -> None:
         raise RuntimeError(f"SemFaceAuthenticationClient.doAuthenticate$1 :cond_25 not matched (n={n_sa})")
     sac.write_text(sat_new, encoding="utf-8", newline="\n")
     patched += 1
-    print(f"  [+] Guarded {patched} Face AIDL/HIDL compat sites (incl. auth HIDL fallback & resetLockout/setFeature null HAT)")
+
+    # HidlToAidlCallbackConverter.onTransact(): M51's weak (SL:2) face@3.0 HAL sends a 0-byte
+    # HardwareAuthToken on match (sendonAuthenticated out size=0). Calling toHardwareAuthToken(byte[0])
+    # throws ArrayIndexOutOfBoundsException: length=0; index=1 in hwbinder, silently dropping
+    # onAuthenticationSucceeded and leaving the phone locked even after "Matched faceId is (1)".
+    hcc = find_smali(srv_dir, "com/android/server/biometrics/sensors/face/hidl/HidlToAidlCallbackConverter.smali")
+    hcct = hcc.read_text(encoding="utf-8")
+    pat_hat = re.compile(
+        r"(if-eqz p3, :cond_\w+\s+)"
+        r"(invoke-static \{p4\}, Lcom/android/server/biometrics/HardwareAuthTokenUtils;->toHardwareAuthToken\(\[B\)Landroid/hardware/keymaster/HardwareAuthToken;\s+"
+        r"move-result-object p2\s+"
+        r"invoke-virtual \{p0, p1, p2\}, Lcom/android/server/biometrics/sensors/face/aidl/SemFaceAidlResponseHandler;->onAuthenticationSucceeded\(ILandroid/hardware/keymaster/HardwareAuthToken;\)V)"
+    )
+    hcct_new, n_hat = pat_hat.subn(
+        (
+            r"\1"
+            "array-length v0, p4\n\n"
+            "    const/16 v1, 0x45\n\n"
+            "    if-ge v0, v1, :cond_hat_len_ok\n\n"
+            "    new-array p4, v1, [B\n\n"
+            "    :cond_hat_len_ok\n"
+            r"    \2"
+        ),
+        hcct,
+        count=1,
+    )
+    if n_hat != 1:
+        raise RuntimeError(f"HidlToAidlCallbackConverter.onTransact() toHardwareAuthToken not matched (n={n_hat})")
+    hcc.write_text(hcct_new, encoding="utf-8", newline="\n")
+    patched += 1
+    print(f"  [+] Guarded {patched} Face AIDL/HIDL compat sites (incl. auth HIDL fallback, empty HAT & resetLockout/setFeature null HAT)")
 
 
 def patch_services(srv_dir: Path, sig_hex: str) -> None:
