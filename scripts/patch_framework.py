@@ -1110,7 +1110,23 @@ def _patch_face_hidl_session_wrapper(srv_dir: Path) -> None:
         raise RuntimeError(f"FaceProvider lambda6 close() cast not matched (n={n_cl})")
     fp.write_text(ft, encoding="utf-8", newline="\n")
     patched += 1
-    print(f"  [+] Guarded {patched} Face AIDL ISessionWrapper cast sites for HIDL compatibility")
+    # HidlToAidlSessionAdapter.resetLockout: FaceResetLockoutClient passes null
+    # HardwareAuthToken on user unlock/post-enroll, crashing system_server with NPE in
+    # HardwareAuthTokenUtils.toByteArray(null). Return early when p1 is null;
+    # FaceResetLockoutClient calls onClientFinished(this, true) synchronously afterward.
+    ha = find_smali(srv_dir, "com/android/server/biometrics/sensors/face/hidl/HidlToAidlSessionAdapter.smali")
+    hat = ha.read_text(encoding="utf-8")
+    hat_new, n_rl = re.subn(
+        r"(\.method public final resetLockout\(Landroid/hardware/keymaster/HardwareAuthToken;\)V\s+\.(?:locals|registers) \d+\n)",
+        r"\1\n    if-nez p1, :cond_hat_ok\n\n    return-void\n\n    :cond_hat_ok\n",
+        hat,
+        count=1,
+    )
+    if n_rl != 1:
+        raise RuntimeError(f"HidlToAidlSessionAdapter.resetLockout() not matched (n={n_rl})")
+    ha.write_text(hat_new, encoding="utf-8", newline="\n")
+    patched += 1
+    print(f"  [+] Guarded {patched} Face AIDL/HIDL compat sites (incl. resetLockout null HAT)")
 
 
 def patch_services(srv_dir: Path, sig_hex: str) -> None:
