@@ -1677,20 +1677,10 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/down_rate_limit_us 20000\n"
         "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/up_rate_limit_us 500\n"
         "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/down_rate_limit_us 20000\n"
-        "    write /sys/devices/system/cpu/cpu0/cpufreq/schedutil/iowait_boost_enable 1\n"
-        "    write /sys/devices/system/cpu/cpu6/cpufreq/schedutil/iowait_boost_enable 1\n"
-        "    # Adreno 618 GPU mild OC (750 MHz via kernel sdmmagpie-gpu.dtsi speed-bin 146)\n"
+        "    # Full stock Adreno 618 GPU (700 MHz max; 750 MHz caused GMU faults/KP on speed-bin 146)\n"
         "    write /sys/class/kgsl/kgsl-3d0/devfreq/governor msm-adreno-tz\n"
-        "    write /sys/class/kgsl/kgsl-3d0/devfreq/max_freq 750000000\n"
-        "    write /sys/class/kgsl/kgsl-3d0/max_gpuclk 750000000\n"
-        "    write /sys/class/kgsl/kgsl-3d0/max_pwrlevel 0\n"
-        "    write /sys/class/kgsl/kgsl-3d0/idle_timer 80\n"
         "    write /sys/class/kgsl/kgsl-3d0/force_clk_on 0\n"
-        "    # Snappy UI/app scheduling + keep camera-daemon responsive during 4K30 recording\n"
-        "    write /dev/stune/top-app/schedtune.boost 10\n"
-        "    write /dev/stune/top-app/schedtune.prefer_idle 1\n"
-        "    write /dev/stune/foreground/schedtune.boost 5\n"
-        "    write /dev/stune/foreground/schedtune.prefer_idle 1\n"
+        "    # Keep camera-daemon/encoder responsive during 4K30 recording\n"
         "    write /dev/stune/camera-daemon/schedtune.boost 15\n"
         "    write /dev/stune/camera-daemon/schedtune.prefer_idle 1\n"
         "    # Stop userspace thermal-engine throttling (kernel critical shutdown stays active)\n"
@@ -1737,6 +1727,18 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
                     out_so.chmod(0o644)
                     extracted_libs += 1
         print(f"  [+] Pre-installed OneFluid.apk -> /system/app/OneFluid/ ({extracted_libs} arm64 libs extracted)")
+        allow_xml = work_dir / "system/system/etc/sysconfig/onefluid-allowed-preload.xml"
+        allow_xml.parent.mkdir(parents=True, exist_ok=True)
+        allow_xml.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n'
+            '<config>\n'
+            '    <allowed-system-preload package="com.fluidmilk.notifications"/>\n'
+            '</config>\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        allow_xml.chmod(0o644)
+        print("  [+] Allowlisted com.fluidmilk.notifications in /system/etc/sysconfig/onefluid-allowed-preload.xml")
 
     # Stop S26U insthk daemon from looping 3x/sec on missing AIDL ISehHdcp/default
     insthk_rc = work_dir / "system/system/etc/init/insthk_qsee.rc"
