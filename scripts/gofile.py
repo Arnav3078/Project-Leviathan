@@ -116,20 +116,37 @@ def download_gofile(content_id: str, out_dir: Path, filename_match: str | None =
         return dest
 
     print(f"Downloading {name} ({expected_size / (1024**3):.2f} GiB) from GoFile...")
-    # Try aria2c first if available for fast segmented download, fallback to curl
-    cmd = [
-        "curl",
-        "-L",
-        "--fail",
-        "--retry", "5",
-        "--retry-delay", "5",
-        "-C", "-",
-        "-H", f"Cookie: accountToken={token}",
-        "-H", f"User-Agent: {UA}",
-        "-o", str(dest),
-        link,
-    ]
-    subprocess.run(cmd, check=True)
+    # Retry in Python with -C - so transient resets (curl exit 18/28/52/56) resume cleanly
+    max_attempts = 8
+    last_rc = 0
+    for attempt in range(1, max_attempts + 1):
+        cmd = [
+            "curl",
+            "-L",
+            "--fail",
+            "--connect-timeout", "30",
+            "--speed-limit", "65536",
+            "--speed-time", "30",
+            "--retry", "3",
+            "--retry-delay", "5",
+            "-C", "-",
+            "-H", f"Cookie: accountToken={token}",
+            "-H", f"User-Agent: {UA}",
+            "-o", str(dest),
+            link,
+        ]
+        res = subprocess.run(cmd)
+        if res.returncode == 0:
+            break
+        last_rc = res.returncode
+        cur_sz = dest.stat().st_size if dest.exists() else 0
+        if expected_size > 0 and cur_sz == expected_size:
+            break
+        if attempt == max_attempts:
+            raise subprocess.CalledProcessError(last_rc, cmd)
+        wait_s = min(30, 5 * attempt)
+        print(f"GoFile curl exited {last_rc} at {cur_sz:,d} B (attempt {attempt}/{max_attempts}); resuming in {wait_s}s...", flush=True)
+        time.sleep(wait_s)
     actual = dest.stat().st_size
     if expected_size > 0 and actual != expected_size:
         raise RuntimeError(f"Size mismatch for {dest}: expected {expected_size}, got {actual}")
