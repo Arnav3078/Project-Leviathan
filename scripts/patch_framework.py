@@ -1134,7 +1134,29 @@ def _patch_face_hidl_session_wrapper(srv_dir: Path) -> None:
         raise RuntimeError(f"HidlToAidlSessionAdapter.setFeature() not matched (n={n_sf})")
     ha.write_text(hat_new, encoding="utf-8", newline="\n")
     patched += 2
-    print(f"  [+] Guarded {patched} Face AIDL/HIDL compat sites (incl. resetLockout & setFeature null HAT)")
+
+    # SemFaceAuthenticationClient.doAuthenticate$1(): when getISessionWrapper$1() returns null
+    # (M51 HIDL face HAL uses HidlToAidlSessionAdapter, not AIDL ISessionWrapper), :cond_25 threw
+    # RemoteException("session is null") on every lock screen wake (782x in logcat).
+    # Delegate to super FaceAuthenticationClient.doAuthenticate$1() which calls
+    # AidlSession.mSession.authenticate(mOperationId) directly (same as when mISehSession == null).
+    sac = find_smali(srv_dir, "com/android/server/biometrics/sensors/face/aidl/SemFaceAuthenticationClient.smali")
+    sat = sac.read_text(encoding="utf-8")
+    sat_new, n_sa = re.subn(
+        r"(:cond_25\s+const-string/jumbo v0, \"session is null\"\s+invoke-static \{v0\}, Lcom/android/server/pm/InitAppsHelper\$\$ExternalSyntheticBUOutline0;->m\(Ljava/lang/String;\)V\s+return-void)",
+        (
+            ":cond_25\n"
+            "    invoke-super {v1}, Lcom/android/server/biometrics/sensors/face/aidl/FaceAuthenticationClient;->doAuthenticate$1()V\n\n"
+            "    return-void"
+        ),
+        sat,
+        count=1,
+    )
+    if n_sa != 1:
+        raise RuntimeError(f"SemFaceAuthenticationClient.doAuthenticate$1 :cond_25 not matched (n={n_sa})")
+    sac.write_text(sat_new, encoding="utf-8", newline="\n")
+    patched += 1
+    print(f"  [+] Guarded {patched} Face AIDL/HIDL compat sites (incl. auth HIDL fallback & resetLockout/setFeature null HAT)")
 
 
 def patch_services(srv_dir: Path, sig_hex: str) -> None:
