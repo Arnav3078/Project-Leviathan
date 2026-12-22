@@ -26,6 +26,7 @@ from smali_utils import (
     ensure_platform_keys,
     find_smali,
     find_smali_glob,
+    get_apktool_cmd,
     patch_method_return_const,
     replace_method_body,
     sign_apk,
@@ -1016,10 +1017,9 @@ def patch_photo_editor_ai(
     new_sig = bytes.fromhex("eb0309aa680108cb7f0109eb02119f9a")
 
     # Find and patch the single DEX containing LVMUtilityInterface.IsHumanSeg([BII)Z
-    baksmali_bin = shutil.which("baksmali")
-    smali_bin = shutil.which("smali")
-    if not baksmali_bin or not smali_bin:
-        raise FileNotFoundError("baksmali/smali not found in PATH")
+    # Wrap just the target DEX in a minimal jar so apktool.jar (always available in CI)
+    # handles baksmali/smali without needing standalone baksmali/smali binaries in PATH.
+    apktool_cmd = get_apktool_cmd(tools_dir)
     patched_dex_name: str | None = None
     patched_dex_bytes: bytes | None = None
     with tempfile.TemporaryDirectory(prefix="pe_lvm_") as td_s:
@@ -1030,12 +1030,13 @@ def patch_photo_editor_ai(
                     continue
                 d = zin.read(n)
                 if b"LVMUtilityInterface" in d and b"IsHumanSeg" in d:
-                    dex_in = td / n
-                    dex_out = td / f"out_{n}"
+                    mini_in = td / f"in_{n}.jar"
+                    mini_out = td / f"out_{n}.jar"
                     sm_dir = td / f"sm_{n}"
-                    dex_in.write_bytes(d)
-                    subprocess.run([baksmali_bin, "d", str(dex_in), "-o", str(sm_dir)], check=True)
-                    lvm_sm = sm_dir / "com/samsung/android/visual/lvmutility/LVMUtilityInterface.smali"
+                    with zipfile.ZipFile(mini_in, "w") as zm:
+                        zm.writestr("classes.dex", d)
+                    subprocess.run(apktool_cmd + ["d", "-f", "-r", "-o", str(sm_dir), str(mini_in)], check=True)
+                    lvm_sm = sm_dir / "smali/com/samsung/android/visual/lvmutility/LVMUtilityInterface.smali"
                     if not lvm_sm.exists():
                         continue
                     txt = lvm_sm.read_text(encoding="utf-8")
@@ -1049,9 +1050,10 @@ def patch_photo_editor_ai(
                     if not replaced:
                         raise RuntimeError("Failed to patch LVMUtilityInterface.IsHumanSeg([BII)Z")
                     lvm_sm.write_text(txt, encoding="utf-8", newline="\n")
-                    subprocess.run([smali_bin, "a", str(sm_dir), "-o", str(dex_out)], check=True)
+                    subprocess.run(apktool_cmd + ["b", "-f", str(sm_dir), "-o", str(mini_out)], check=True)
+                    with zipfile.ZipFile(mini_out, "r") as zo:
+                        patched_dex_bytes = zo.read("classes.dex")
                     patched_dex_name = n
-                    patched_dex_bytes = dex_out.read_bytes()
                     break
     if not patched_dex_name or patched_dex_bytes is None:
         raise RuntimeError(f"LVMUtilityInterface.IsHumanSeg([BII)Z not found in {apk_path}")
