@@ -453,6 +453,39 @@ def patch_samsung_camera(dec_dir: Path) -> None:
         new_code, _ = replace_method_body(code, f"a(I){class_type}", body)
         tf.write_text(new_code, encoding="utf-8", newline="\n")
 
+    # Guard KeyCommandIdMap.getCommandId against M51 Slow Motion values absent in S26U
+    # (BACK_CAMCORDER_SLOW_MOTION_RESOLUTION value=8, FRONT_CAMCORDER_SLOW_MOTION_RESOLUTION value=13).
+    slowmo_map_patched = 0
+    for sm in dec_dir.rglob("*.smali"):
+        sc = sm.read_text(encoding="utf-8", errors="ignore")
+        if "getCommandId: KeyCommandIdMap not contain key = " not in sc:
+            continue
+        sc_new, n_sm = re.subn(
+            r"(:cond_0\s+)(new-instance v0, Ljava/lang/IllegalArgumentException;)",
+            (
+                r"\1sget-object v0, Lcb/h0;->BACK_CAMCORDER_SLOW_MOTION_RESOLUTION:Lcb/h0;\n\n"
+                r"    if-ne p0, v0, :cond_not_back_sm\n\n"
+                r"    sget-object v0, Lcb/n0;->BACK_SLOW_MOTION_RESOLUTION_FHD_120:Lcb/n0;\n\n"
+                r"    return-object v0\n\n"
+                r"    :cond_not_back_sm\n"
+                r"    sget-object v0, Lcb/h0;->FRONT_CAMCORDER_SLOW_MOTION_RESOLUTION:Lcb/h0;\n\n"
+                r"    if-ne p0, v0, :cond_not_front_sm\n\n"
+                r"    sget-object v0, Lcb/n0;->FRONT_SLOW_MOTION_RESOLUTION_FHD_120:Lcb/n0;\n\n"
+                r"    return-object v0\n\n"
+                r"    :cond_not_front_sm\n"
+                r"    \2"
+            ),
+            sc,
+            count=1,
+        )
+        if n_sm == 1:
+            sm.write_text(sc_new, encoding="utf-8", newline="\n")
+            slowmo_map_patched += 1
+            print(f"  [+] Guarded KeyCommandIdMap.getCommandId in {sm.name} for Slow Motion resolutions")
+            break
+    if slowmo_map_patched != 1:
+        raise RuntimeError(f"KeyCommandIdMap.getCommandId Slow Motion guard not applied (n={slowmo_map_patched})")
+
     # Guard resolution-ID lookup helper (e.g. Ltg/d;->j1(I)Z) against invalid/negative IDs
     # when a sensor resolution is absent from S26U's cb/n2 enum.
     res_enum_type = None
@@ -1058,6 +1091,78 @@ def patch_photo_editor_ai(
     if not patched_dex_name or patched_dex_bytes is None:
         raise RuntimeError(f"LVMUtilityInterface.IsHumanSeg([BII)Z not found in {apk_path}")
 
+    # 3. SPE_InvisibleWatermarkUtil (b1.a): when UniCore IPP_AAR reports invisible watermark
+    #    unavailable on M51 (missing S26U config), Save copy throws a1 and aborts the save.
+    #    Return new z0(p1) cleanly so the edited image (and visible Galaxy AI watermark) saves.
+    wm_dex_name: str | None = None
+    wm_dex_bytes: bytes | None = None
+    with tempfile.TemporaryDirectory(prefix="pe_wm_") as td_s:
+        td = Path(td_s)
+        with zipfile.ZipFile(apk_path, "r") as zin:
+            for n in sorted(zin.namelist()):
+                if not re.fullmatch(r"classes\d*\.dex", n):
+                    continue
+                d = zin.read(n)
+                if b"Invisible watermark is not available" in d and b"SPE_InvisibleWatermarkUtil" in d:
+                    mini_in = td / f"in_{n}.jar"
+                    mini_out = td / f"out_{n}.jar"
+                    sm_dir = td / f"sm_{n}"
+                    with zipfile.ZipFile(mini_in, "w") as zm:
+                        zm.writestr("classes.dex", d)
+                    subprocess.run(apktool_cmd + ["d", "-f", "-r", "-o", str(sm_dir), str(mini_in)], check=True)
+                    wm_sm = sm_dir / "smali/com/sec/android/mimage/photoretouching/spe/util/b1.smali"
+                    if not wm_sm.exists():
+                        continue
+                    wtxt = wm_sm.read_text(encoding="utf-8")
+                    # Keep catch_10 / catch_11 from clobbering p1 (source Bitmap) before falling back
+                    wtxt, n_c = re.subn(
+                        r"(:catch_10\s+move-exception )p1((?:\s+\.line \d+)*\s+goto :goto_c(?:\s+\.line \d+)*\s+:catch_11\s+move-exception )p1((?:\s+\.line \d+)*\s+goto :goto_d)",
+                        r"\1v3\2v3\3",
+                        wtxt,
+                        count=1,
+                    )
+                    if n_c != 1:
+                        raise RuntimeError(f"SPE_InvisibleWatermarkUtil catch_10/11 not matched (n={n_c})")
+                    wtxt, n_9 = re.subn(
+                        r"(:cond_9(?:\s+\.line \d+)*\s+const-string p1, \"Invisible watermark is not available\"(?:\s+\.line \d+)*\s+invoke-static \{p0, p1, v2\}, Lcom/sec/android/mimage/photoretouching/spe/util/b1;->c\(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Throwable;\)V(?:\s+\.line \d+)*\s+throw v2)",
+                        (
+                            ":cond_9\n"
+                            "    const-string v0, \"SPE_InvisibleWatermarkUtil\"\n\n"
+                            "    const-string v2, \"Invisible watermark unavailable; saving without invisible watermark\"\n\n"
+                            "    invoke-static {v0, v2}, Landroid/util/Log;->w(Ljava/lang/String;Ljava/lang/String;)I\n\n"
+                            "    new-instance v0, Lcom/sec/android/mimage/photoretouching/spe/util/z0;\n\n"
+                            "    invoke-direct {v0, p1}, Lcom/sec/android/mimage/photoretouching/spe/util/z0;-><init>(Landroid/graphics/Bitmap;)V\n\n"
+                            "    monitor-exit v1\n\n"
+                            "    return-object v0"
+                        ),
+                        wtxt,
+                        count=1,
+                    )
+                    if n_9 != 1:
+                        raise RuntimeError(f"SPE_InvisibleWatermarkUtil :cond_9 not matched (n={n_9})")
+                    wtxt, n_gc = re.subn(
+                        r"(:goto_c(?:\s+\.line \d+)*\s+const-string v0, \"Failed to load the invisible watermark framework\"(?:\s+\.line \d+)*\s+invoke-static \{p0, v0, p1\}, Lcom/sec/android/mimage/photoretouching/spe/util/b1;->c\(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Throwable;\)V(?:\s+\.line \d+)*\s+throw v2)",
+                        ":goto_c\n    goto :cond_9",
+                        wtxt,
+                        count=1,
+                    )
+                    wtxt, n_gd = re.subn(
+                        r"(:goto_d(?:\s+\.line \d+)*\s+const-string v0, \"Failed to check invisible watermark availability\"(?:\s+\.line \d+)*\s+invoke-static \{p0, v0, p1\}, Lcom/sec/android/mimage/photoretouching/spe/util/b1;->c\(Landroid/content/Context;Ljava/lang/String;Ljava/lang/Throwable;\)V(?:\s+\.line \d+)*\s+throw v2)",
+                        ":goto_d\n    goto :cond_9",
+                        wtxt,
+                        count=1,
+                    )
+                    if n_gc != 1 or n_gd != 1:
+                        raise RuntimeError(f"SPE_InvisibleWatermarkUtil goto_c/d not matched (c={n_gc}, d={n_gd})")
+                    wm_sm.write_text(wtxt, encoding="utf-8", newline="\n")
+                    subprocess.run(apktool_cmd + ["b", "-f", str(sm_dir), "-o", str(mini_out)], check=True)
+                    with zipfile.ZipFile(mini_out, "r") as zo:
+                        wm_dex_bytes = zo.read("classes.dex")
+                    wm_dex_name = n
+                    break
+    if not wm_dex_name or wm_dex_bytes is None:
+        raise RuntimeError(f"SPE_InvisibleWatermarkUtil b1.a() not found in {apk_path}")
+
     tmp_out = apk_path.with_suffix(".petpatch.apk")
     patched = False
     with zipfile.ZipFile(apk_path, "r") as zin, zipfile.ZipFile(tmp_out, "w") as zout:
@@ -1071,6 +1176,8 @@ def patch_photo_editor_ai(
                 patched = True
             elif info.filename == patched_dex_name:
                 data = patched_dex_bytes
+            elif info.filename == wm_dex_name:
+                data = wm_dex_bytes
             zinfo = zipfile.ZipInfo(info.filename, date_time=info.date_time)
             zinfo.compress_type = info.compress_type
             zinfo.external_attr = info.external_attr
@@ -1081,7 +1188,7 @@ def patch_photo_editor_ai(
     shutil.move(str(tmp_out), str(apk_path))
     _zipalign(apk_path, tools_dir=tools_dir)
     sign_apk(apk_path, cert_pem, pk8)
-    print(f"  [+] Patched {target_entry} (csinv -> csel) + {patched_dex_name} IsHumanSeg()->false and re-signed {apk_path.name}")
+    print(f"  [+] Patched {target_entry} + {patched_dex_name} IsHumanSeg()->false + {wm_dex_name} InvisibleWatermark fallback and re-signed {apk_path.name}")
 
 
 # ---------------------------------------------------------------------------

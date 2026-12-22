@@ -1124,9 +1124,17 @@ def _patch_face_hidl_session_wrapper(srv_dir: Path) -> None:
     )
     if n_rl != 1:
         raise RuntimeError(f"HidlToAidlSessionAdapter.resetLockout() not matched (n={n_rl})")
+    hat_new, n_sf = re.subn(
+        r"(\.method public final setFeature\(Landroid/hardware/keymaster/HardwareAuthToken;BZ\)V\s+\.(?:locals|registers) \d+\n)",
+        r"\1\n    if-nez p1, :cond_sf_hat_ok\n\n    return-void\n\n    :cond_sf_hat_ok\n",
+        hat_new,
+        count=1,
+    )
+    if n_sf != 1:
+        raise RuntimeError(f"HidlToAidlSessionAdapter.setFeature() not matched (n={n_sf})")
     ha.write_text(hat_new, encoding="utf-8", newline="\n")
-    patched += 1
-    print(f"  [+] Guarded {patched} Face AIDL/HIDL compat sites (incl. resetLockout null HAT)")
+    patched += 2
+    print(f"  [+] Guarded {patched} Face AIDL/HIDL compat sites (incl. resetLockout & setFeature null HAT)")
 
 
 def patch_services(srv_dir: Path, sig_hex: str) -> None:

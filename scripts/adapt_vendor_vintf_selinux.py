@@ -1335,7 +1335,7 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "ro.config.max_starting_bg": "4",
         "debug.sf.early_phase_offset_ns": "500000",
         "debug.sf.early_app_phase_offset_ns": "500000",
-        "sys.sysctl.swappiness": "60",
+        "sys.sysctl.swappiness": "100",
         "ro.slmk.dha_cached_max": "24",
         "ro.slmk.dha_empty_max": "24",
         "ro.slmk.custom_sw_limit": "2048",
@@ -1397,7 +1397,7 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "persist.sys.unica.nativeblur": "true",
         "renderthread.skia.reduceopstasksplitting": "true",
         "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
-        "sys.sysctl.swappiness": "60",
+        "sys.sysctl.swappiness": "100",
         "ro.slmk.dha_cached_max": "24",
         "ro.slmk.dha_empty_max": "24",
         "ro.slmk.custom_sw_limit": "2048",
@@ -1658,7 +1658,7 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
     perf_rc.write_text(
         "on property:sys.boot_completed=1\n"
         "    # Reduce kswapd0 CPU thrash and keep filesystem metadata cached\n"
-        "    write /proc/sys/vm/swappiness 60\n"
+        "    write /proc/sys/vm/swappiness 100\n"
         "    write /proc/sys/vm/vfs_cache_pressure 50\n"
         "    write /proc/sys/vm/dirty_ratio 15\n"
         "    write /proc/sys/vm/watermark_scale_factor 10\n"
@@ -1704,6 +1704,15 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         newline="\n",
     )
     print("  [+] Installed /system/etc/init/leviathan_perf.rc for CPU/GPU/IO/VM tuning")
+
+    # Stop S26U insthk daemon from looping 3x/sec on missing AIDL ISehHdcp/default
+    insthk_rc = work_dir / "system/system/etc/init/insthk_qsee.rc"
+    if insthk_rc.exists():
+        irc = insthk_rc.read_text(encoding="utf-8")
+        irc_new = re.sub(r"(?m)^([ \t]*start insthk)\b", r"    # disabled on M51 (no AIDL ISehHdcp/default): \1", irc)
+        if irc_new != irc:
+            insthk_rc.write_text(irc_new, encoding="utf-8", newline="\n")
+            print("  [+] Disabled S26U insthk start in insthk_qsee.rc (stops ISehHdcp 3x/sec binder stall)")
 
     # Remove only crashing non-M51 SoC shims (sbauth if missing in M51, fabric_crypto without Fkeymaster HAL, + QCC telemetry)
     if not (m51_sys_dir / "system/bin/sbauth").exists():

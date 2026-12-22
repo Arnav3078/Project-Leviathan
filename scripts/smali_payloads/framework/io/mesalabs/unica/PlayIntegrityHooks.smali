@@ -537,11 +537,21 @@
 
     const/4 v2, 0x0
 
+    if-nez p0, :cond_ctx_ok
+
+    return v2
+
+    :cond_ctx_ok
     :try_start_0
     invoke-virtual {p0}, Landroid/content/Context;->getPackageManager()Landroid/content/pm/PackageManager;
 
     move-result-object p0
 
+    if-nez p0, :cond_pm_ok
+
+    return v2
+
+    :cond_pm_ok
     const-string v3, "com.google.android.gms"
 
     invoke-virtual {p0, v3, v2}, Landroid/content/pm/PackageManager;->getApplicationInfo(Ljava/lang/String;I)Landroid/content/pm/ApplicationInfo;
