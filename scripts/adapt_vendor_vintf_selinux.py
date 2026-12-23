@@ -1332,23 +1332,25 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "persist.sys.scrollingcache": "3",
         "debug.performance.tuning": "1",
         "video.accelerate.hw": "1",
-        "ro.sys.fw.bg_apps_limit": "32",
-        "ro.config.max_starting_bg": "4",
+        "ro.sys.fw.bg_apps_limit": "24",
+        "ro.config.max_starting_bg": "2",
         "debug.sf.early_phase_offset_ns": None,
         "debug.sf.early_app_phase_offset_ns": None,
         "sys.sysctl.swappiness": "100",
-        "ro.slmk.dha_cached_max": "24",
-        "ro.slmk.dha_empty_max": "24",
+        "ro.slmk.dha_cached_max": "16",
+        "ro.slmk.dha_empty_max": "16",
         "ro.slmk.custom_sw_limit": "2048",
         "ro.slmk.upgrade_pressure": "80",
-        "ro.slmk.freelimit_val": "5",
+        "ro.slmk.freelimit_val": "11",
         "ro.lmk.swap_free_low_percentage": "10",
         "ro.slmk.swap_free_low_percentage": "10",
-        "dalvik.vm.dex2oat-threads": "8",
+        "dalvik.vm.dex2oat-threads": "4",
         "dalvik.vm.boot-dex2oat-threads": "8",
-        "dalvik.vm.image-dex2oat-threads": "8",
-        "dalvik.vm.dex2oat-cpu-set": "0,1,2,3,4,5,6,7",
+        "dalvik.vm.image-dex2oat-threads": "6",
+        "dalvik.vm.dex2oat-cpu-set": "0,1,2,3,4,5",
         "dalvik.vm.boot-dex2oat-cpu-set": "0,1,2,3,4,5,6,7",
+        "dalvik.vm.background-dex2oat-threads": "2",
+        "dalvik.vm.background-dex2oat-cpu-set": "0,1,2,3",
         "dalvik.vm.dex2oat64.enabled": "true",
         "dalvik.vm.heapgrowthlimit": "384m",
         "dalvik.vm.heapsize": "512m",
@@ -1399,11 +1401,11 @@ def apply_props_and_floating_features(work_dir: Path) -> None:
         "renderthread.skia.reduceopstasksplitting": "true",
         "ro.surface_flinger.max_frame_buffer_acquired_buffers": "3",
         "sys.sysctl.swappiness": "100",
-        "ro.slmk.dha_cached_max": "24",
-        "ro.slmk.dha_empty_max": "24",
+        "ro.slmk.dha_cached_max": "16",
+        "ro.slmk.dha_empty_max": "16",
         "ro.slmk.custom_sw_limit": "2048",
         "ro.slmk.upgrade_pressure": "80",
-        "ro.slmk.freelimit_val": "5",
+        "ro.slmk.freelimit_val": "11",
         "ro.lmk.swap_free_low_percentage": "10",
         "ro.slmk.swap_free_low_percentage": "10",
         "ro.sf.blurs_are_expensive": None,
@@ -1658,16 +1660,9 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
     perf_rc.parent.mkdir(parents=True, exist_ok=True)
     perf_rc.write_text(
         "on property:sys.boot_completed=1\n"
-        "    # Reduce kswapd0 CPU thrash and keep filesystem metadata cached\n"
-        "    write /proc/sys/vm/swappiness 100\n"
-        "    write /proc/sys/vm/vfs_cache_pressure 50\n"
-        "    write /proc/sys/vm/dirty_ratio 15\n"
-        "    write /proc/sys/vm/watermark_scale_factor 10\n"
-        "    write /proc/sys/vm/extra_free_kbytes 24576\n"
-        "    write /proc/sys/vm/dirty_background_ratio 5\n"
-        "    # Larger I/O read-ahead buffer for snappier app & One UI loading\n"
-        "    write /sys/block/sda/queue/read_ahead_kb 1024\n"
-        "    write /sys/block/mmcblk0/queue/read_ahead_kb 1024\n"
+        "    # Balanced UFS read-ahead (avoids random 4K read amplification after boot)\n"
+        "    write /sys/block/sda/queue/read_ahead_kb 512\n"
+        "    write /sys/block/mmcblk0/queue/read_ahead_kb 512\n"
         "    # Unlock full CPU max frequencies on SM7150 (little 0-5 @ 1.8GHz, big 6-7 @ 2.2GHz)\n"
         "    write /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor schedutil\n"
         "    write /sys/devices/system/cpu/cpu6/cpufreq/scaling_governor schedutil\n"
@@ -1691,6 +1686,13 @@ def adapt_camera_audio_codecs_perf_and_perms(work_dir: Path, m51_sys_dir: Path) 
         "    stop traced\n"
         "    stop traced_probes\n"
         "on early-boot\n"
+        "    # Apply VM reclaim tuning early so post-boot unlock doesn't thrash kswapd0\n"
+        "    write /proc/sys/vm/swappiness 100\n"
+        "    write /proc/sys/vm/vfs_cache_pressure 50\n"
+        "    write /proc/sys/vm/dirty_ratio 15\n"
+        "    write /proc/sys/vm/watermark_scale_factor 20\n"
+        "    write /proc/sys/vm/extra_free_kbytes 32768\n"
+        "    write /proc/sys/vm/dirty_background_ratio 5\n"
         "    setprop persist.traced.enable 0\n"
         "    setprop secmm.codecsolution.ready 0\n"
         "    setprop debug.perfmond.default.perfetto 0\n"
